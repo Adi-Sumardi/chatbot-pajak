@@ -355,3 +355,88 @@ async def structure_with_llm(
         row["row_number"] = idx
     logger.info(f"LLM OCR: extracted {len(all_rows)} transactions from {len(pages_text)} pages")
     return all_rows
+
+
+# ── Local tier (T1): Ollama, one page per call, TSV output ──────────────────────
+
+LOCAL_MAX_CHARS_PER_PAGE = 9_000  # keeps prompt + output inside an 8k context
+LOCAL_MAX_OUTPUT_TOKENS = 3_072
+
+_LOCAL_SYSTEM = (
+    "Kamu mengekstrak transaksi dari teks rekening koran bank Indonesia. "
+    "Jawab hanya dengan baris data TSV, tanpa penjelasan."
+)
+
+
+def _build_local_prompt(text: str, bank_name: str | None, page_no: int, year: int | None) -> str:
+    year_hint = (
+        f"Jika tanggal tanpa tahun, pakai tahun {year}.\n" if year
+        else "Jika tanggal tanpa tahun, ambil tahun dari periode laporan bila ada.\n"
+    )
+    return (
+        f"Teks halaman {page_no} rekening koran Bank {(bank_name or '').upper() or 'tidak diketahui'}:\n"
+        "---\n"
+        f"{text[:LOCAL_MAX_CHARS_PER_PAGE]}\n"
+        "---\n\n"
+        "Tulis SATU baris per transaksi, 5 kolom dipisah karakter TAB:\n"
+        "TANGGAL<TAB>KETERANGAN<TAB>DEBIT<TAB>KREDIT<TAB>SALDO\n\n"
+        "Aturan:\n"
+        "- TANGGAL format DD/MM/YYYY.\n"
+        "- DEBIT = uang keluar, KREDIT = uang masuk, SALDO = saldo setelah transaksi.\n"
+        "- Angka tanpa pemisah ribuan, titik untuk desimal (contoh 1500000.00). "
+        "Kolom yang tidak ada dibiarkan kosong.\n"
+        "- Keterangan lanjutan di baris berikutnya digabung ke transaksinya.\n"
+        "- Lewati header, footer, saldo awal/akhir, dan baris total.\n"
+        f"- {year_hint}"
+        "- Jangan menulis judul kolom atau teks lain."
+    )
+
+
+def _parse_local_tsv(raw: str, page_no: int) -> list[dict]:
+    """Parse the TSV answer. Lines that don't look like a transaction are dropped,
+    so a reply that was cut off still yields every complete line before the cut."""
+    from app.services.ocr_service import _parse_amount  # lazy: ocr_service imports this module lazily too
+
+    rows: list[dict] = []
+    for line in raw.replace("```", "").splitlines():
+        if "\t" not in line:
+            continue
+        cells = [c.strip() for c in line.split("\t")]
+        cells += [""] * (5 - len(cells))
+        tanggal = _parse_date_str(cells[0])
+        if not tanggal:
+            continue  # header echo, chatter, or a truncated last line
+        debit, kredit, saldo = (_parse_amount(c) if c else None for c in cells[2:5])
+        if debit is None and kredit is None and saldo is None:
+            continue
+        rows.append({
+            "row_number": len(rows) + 1,
+            "page_number": page_no,
+            "tanggal": tanggal,
+            "keterangan": cells[1] or None,
+            "debit": abs(debit) if debit is not None else None,
+            "kredit": abs(kredit) if kredit is not None else None,
+            "saldo": saldo,
+            "raw_text": line,
+        })
+    return rows
+
+
+async def structure_local_page(
+    page_no: int,
+    text: str,
+    bank_name: str | None = None,
+    year: int | None = None,
+) -> list[dict]:
+    """Structure one page with the local LLM. Raises local_llm.LocalLLMError if
+    the server is unreachable or times out (callers stop using the local tier)."""
+    from app.services import local_llm
+
+    raw = await local_llm.generate(
+        _build_local_prompt(text, bank_name, page_no, year),
+        system=_LOCAL_SYSTEM,
+        max_tokens=LOCAL_MAX_OUTPUT_TOKENS,
+    )
+    rows = _parse_local_tsv(raw, page_no)
+    logger.info(f"Local LLM: page {page_no} → {len(rows)} rows")
+    return rows

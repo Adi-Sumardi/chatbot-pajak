@@ -2,6 +2,7 @@
 and escalation of only the failed pages to the cloud LLM."""
 
 import json
+from datetime import date
 from decimal import Decimal
 
 import pytest
@@ -160,7 +161,7 @@ class TestParser:
 
 def _llm_rows(expected: list[dict], page: int) -> list[dict]:
     return [
-        dict(row_number=i, page_number=page, tanggal=None, keterangan="X", raw_text="{}", **e)
+        dict(row_number=i, page_number=page, tanggal=date(2026, 1, 15), keterangan="X", raw_text="{}", **e)
         for i, e in enumerate(expected, 1)
     ]
 
@@ -280,3 +281,137 @@ class TestStructurePages:
         monkeypatch.setattr(llm_ocr_service, "_call_openai", down)
         out = await llm_ocr_service.structure_pages([(1, "teks")], ai_model="claude")
         assert out == [([1], None)]
+
+
+# ---------------------------------------------------------------- local tier (phase 3)
+
+
+@pytest.fixture
+def local_enabled(monkeypatch):
+    from app.services import local_llm
+
+    monkeypatch.setattr(local_llm, "is_enabled", lambda: True)
+    monkeypatch.setattr(ocr_service.settings, "OCR_LLM_POLICY", "local_first")
+
+
+@pytest.mark.asyncio
+class TestLocalTier:
+    async def test_local_fix_means_no_cloud_call(self, tmp_path, monkeypatch, local_enabled):
+        path, expected = _statement(tmp_path, corrupt_page2_row=4)
+        asked: list[int] = []
+
+        async def fake_local(page_no, text, bank, year):
+            asked.append(page_no)
+            return _llm_rows(expected[page_no], page_no)
+
+        async def no_cloud(*args, **kwargs):
+            raise AssertionError("cloud called although the local LLM fixed the page")
+
+        monkeypatch.setattr(llm_ocr_service, "structure_local_page", fake_local)
+        monkeypatch.setattr(llm_ocr_service, "structure_pages", no_cloud)
+        progress: list[int] = []
+
+        async def on_progress(n):
+            progress.append(n)
+
+        rows = await process_pdf(path, "bca", 2026, "claude", on_progress)
+        assert asked == [2]
+        assert [r["source"] for r in rows] == ["parser"] * 12 + ["local_llm"] * 12
+        assert progress == [1, 2, 2]
+
+    async def test_unfixed_page_goes_to_cloud(self, tmp_path, monkeypatch, local_enabled):
+        path, expected = _statement(tmp_path, corrupt_page2_row=4)
+        sent: list[list[int]] = []
+
+        async def bad_local(page_no, text, bank, year):
+            return []  # model produced nothing usable
+
+        async def cloud(pages, *args, **kwargs):
+            sent.append([n for n, _ in pages])
+            return [([2], _llm_rows(expected[2], 2))]
+
+        monkeypatch.setattr(llm_ocr_service, "structure_local_page", bad_local)
+        monkeypatch.setattr(llm_ocr_service, "structure_pages", cloud)
+        rows = await process_pdf(path, "bca", 2026)
+        assert sent == [[2]]
+        assert rows[-1]["source"] == "cloud_llm"
+
+    async def test_local_server_down_falls_through_to_cloud(self, tmp_path, monkeypatch, local_enabled):
+        from app.services.local_llm import LocalLLMError
+
+        path, expected = _statement(tmp_path, corrupt_page2_row=0)  # pages 1 and 2 fail
+        calls = 0
+
+        async def down(page_no, text, bank, year):
+            nonlocal calls
+            calls += 1
+            raise LocalLLMError("ConnectError")
+
+        sent: list[list[int]] = []
+
+        async def cloud(pages, *args, **kwargs):
+            sent.append([n for n, _ in pages])
+            return [([1, 2], None)]
+
+        monkeypatch.setattr(llm_ocr_service, "structure_local_page", down)
+        monkeypatch.setattr(llm_ocr_service, "structure_pages", cloud)
+        await process_pdf(path, "bca", 2026)
+        assert calls == 1  # gave up on the local tier after the first connection failure
+        assert sent == [[1, 2]]
+
+    async def test_local_only_uses_local_but_never_cloud(self, tmp_path, monkeypatch, local_enabled):
+        path, expected = _statement(tmp_path, corrupt_page2_row=4)
+        monkeypatch.setattr(ocr_service.settings, "OCR_LLM_POLICY", "local_only")
+
+        async def fake_local(page_no, text, bank, year):
+            return _llm_rows(expected[page_no], page_no)
+
+        async def no_cloud(*args, **kwargs):
+            raise AssertionError("cloud called under local_only")
+
+        monkeypatch.setattr(llm_ocr_service, "structure_local_page", fake_local)
+        monkeypatch.setattr(llm_ocr_service, "structure_pages", no_cloud)
+        rows = await process_pdf(path, "bca", 2026)
+        assert rows[-1]["source"] == "local_llm"
+
+
+class TestLocalTSV:
+    def test_parses_rows_and_drops_noise(self):
+        raw = (
+            "Berikut hasilnya:\n"
+            "TANGGAL\tKETERANGAN\tDEBIT\tKREDIT\tSALDO\n"
+            "02/01/2026\tTRSF MASUK BUDI\t\t1000000.00\t6000000.00\n"
+            "03/01/2026\tBIAYA ADM\t15.000,00\t\t5985000\n"
+            "04/01/2026\tTARIK TUN"  # cut off mid-line
+        )
+        rows = llm_ocr_service._parse_local_tsv(raw, 3)
+        assert [(r["debit"], r["kredit"], r["saldo"]) for r in rows] == [
+            (None, Decimal("1000000.00"), Decimal("6000000.00")),
+            (Decimal("15000.00"), None, Decimal("5985000")),
+        ]
+        assert {r["page_number"] for r in rows} == {3}
+
+
+@pytest.mark.asyncio
+class TestLocalTitle:
+    async def test_title_uses_local_llm_when_configured(self, monkeypatch):
+        from app.services import ai_service, local_llm
+
+        async def fake_generate(prompt, **kwargs):
+            return '"Hitung PPh 21 Karyawan Tetap"\n'
+
+        monkeypatch.setattr(local_llm, "is_enabled", lambda: True)
+        monkeypatch.setattr(local_llm, "generate", fake_generate)
+        assert await ai_service.generate_title("berapa pph 21 karyawan tetap?") == "Hitung PPh 21 Karyawan Tetap"
+
+    async def test_title_falls_back_when_local_down(self, monkeypatch):
+        from app.services import ai_service, local_llm
+
+        async def down(prompt, **kwargs):
+            raise local_llm.LocalLLMError("timeout")
+
+        monkeypatch.setattr(local_llm, "is_enabled", lambda: True)
+        monkeypatch.setattr(local_llm, "generate", down)
+        monkeypatch.setattr(ai_service.settings, "OPENAI_API_KEY", "")  # cloud fails too → truncated message
+        title = await ai_service.generate_title("pertanyaan pendek", ai_model="openai")
+        assert title == "pertanyaan pendek"

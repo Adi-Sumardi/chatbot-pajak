@@ -41,6 +41,12 @@ class Settings(BaseSettings):
     #   cloud_first — whole document to the cloud LLM, parser as fallback (pre-phase-2 behaviour)
     OCR_LLM_POLICY: Literal["local_only", "local_first", "cloud_first"] = "local_first"
 
+    # Local LLM (Ollama). Empty URL = no local tier: failed OCR pages go straight to
+    # the cloud (or stay as parsed under local_only) and titles use the cloud model.
+    LOCAL_LLM_URL: str = ""                              # e.g. http://127.0.0.1:11434
+    LOCAL_LLM_MODEL: str = "qwen2.5:7b-instruct-q4_K_M"
+    LOCAL_LLM_TIMEOUT_S: float = 120.0                   # per OCR page; titles use a shorter cap
+
     # File Storage
     UPLOAD_DIR: str = "storage/uploads"
     EXPORT_DIR: str = "storage/exports"

@@ -912,6 +912,21 @@ async def _report(on_progress, pages_done: int) -> None:
         logger.warning(f"OCR progress callback failed: {e}")
 
 
+def _anchor_before(final: dict[int, list[dict]], page_no: int):
+    """Last printed saldo on the pages before page_no (as they stand now)."""
+    for n in sorted((n for n in final if n < page_no), reverse=True):
+        for r in reversed(final[n]):
+            if r.get("saldo") is not None:
+                return r["saldo"]
+    return None
+
+
+def _still_fails(page: PageParse, rows: list[dict], anchor, tolerance) -> bool:
+    seed = [{"saldo": anchor}] if anchor is not None else []
+    verdicts = check_running_balance(seed + rows, tolerance)[len(seed):]
+    return _page_failure(PageParse(page.page_number, page.text, rows, page.candidates), verdicts) is not None
+
+
 async def process_pdf(
     file_path: str,
     bank_name: str | None = None,
@@ -921,19 +936,21 @@ async def process_pdf(
 ) -> list[dict]:
     """Extract and parse a bank statement PDF into rows in statement order.
 
-    settings.OCR_LLM_POLICY decides what may leave the server:
-    - local_first (default): every page goes through the deterministic parser
-      and is validated (fill rate, row coverage, running balance). Only pages
-      that fail are sent to the cloud LLM, and the LLM version of a page is
-      kept only if it scores at least as well as the parser's.
-    - local_only: same, but failed pages are never sent anywhere; their rows
-      are kept as parsed and the balance flags point the user at them.
-    - cloud_first: the whole document goes to the cloud LLM, parser as fallback.
+    Every page goes through the deterministic parser and is validated (fill
+    rate, row coverage, running balance). Pages that fail are escalated:
+      T1  local LLM (Ollama), if LOCAL_LLM_URL is set — page by page
+      T2  cloud LLM, only under OCR_LLM_POLICY=local_first, only for pages
+          T1 could not fix
+    A tier's version of a page replaces the current one only if it scores at
+    least as well on the running balance. Under local_only nothing leaves the
+    server; under cloud_first the whole document goes to the cloud LLM.
 
-    Every row carries "source" ("parser" | "cloud_llm") and "page_number".
-    on_progress (async, pages_done:int) is called as pages are finished.
-    Raises ScannedPDFError for image-only PDFs.
+    Every row carries "source" ("parser" | "local_llm" | "cloud_llm") and
+    "page_number". on_progress (async, pages_done:int) is called as pages are
+    finished. Raises ScannedPDFError for image-only PDFs.
     """
+    from app.services import local_llm
+
     policy = settings.OCR_LLM_POLICY
     pages = await asyncio.to_thread(parse_pages, file_path, bank_name, year)
     if pages and all(len(p.text.strip()) < TEXT_PAGE_MIN_CHARS for p in pages):
@@ -944,32 +961,60 @@ async def process_pdf(
 
     tolerance = settings.OCR_BALANCE_TOLERANCE
     failures = evaluate_pages(pages, tolerance)
-    pages_ok = len(pages) - len(failures)
-    await _report(on_progress, pages_ok)
+    done = len(pages) - len(failures)
+    await _report(on_progress, done)
 
     final: dict[int, list[dict]] = {p.page_number: _tag(p.rows, "parser") for p in pages}
-    replaced = 0
-    if failures and policy == "local_first":
+    remaining = sorted(failures)
+    fixed_local = replaced_cloud = 0
+
+    # T1: local LLM, one page at a time (the GPU handles one request at a time anyway)
+    if remaining and local_llm.is_enabled():
+        from app.services.llm_ocr_service import structure_local_page
+
+        still: list[int] = []
+        for i, n in enumerate(remaining):
+            page = pages[n - 1]
+            try:
+                rows = await structure_local_page(n, page.text, bank_name, year)
+            except local_llm.LocalLLMError as e:
+                logger.warning(f"Local LLM unavailable ({e}); skipping local tier for the rest of this file")
+                still.extend(remaining[i:])
+                break
+            anchor = _anchor_before(final, n)
+            if rows and _balance_score(rows, anchor, tolerance) <= _balance_score(final[n], anchor, tolerance):
+                final[n] = _tag(rows, "local_llm")
+            if _still_fails(page, final[n], anchor, tolerance):
+                still.append(n)
+            else:
+                fixed_local += 1
+                done += 1
+                await _report(on_progress, done)
+        remaining = still
+
+    # T2: cloud LLM for whatever the local tier could not fix
+    if remaining and policy == "local_first":
         from app.services.llm_ocr_service import structure_pages
 
-        to_send = [(n, pages[n - 1].text) for n in sorted(failures)]
+        base = done
 
-        async def _escalation_progress(done: int) -> None:
-            await _report(on_progress, pages_ok + done)
+        async def _cloud_progress(n_done: int) -> None:
+            await _report(on_progress, base + n_done)
 
-        chunks = await structure_pages(to_send, bank_name, year, ai_model, _escalation_progress)
+        chunks = await structure_pages(
+            [(n, pages[n - 1].text) for n in remaining], bank_name, year, ai_model, _cloud_progress
+        )
         for page_numbers, llm_rows in chunks:  # page order, so anchors below are final
             if not llm_rows:
-                continue  # LLM unreachable or found nothing: keep the parser rows
+                continue  # LLM unreachable or found nothing: keep what we have
             first = page_numbers[0]
-            before = [r for n in sorted(final) if n < first for r in final[n]]
-            anchor = next((r["saldo"] for r in reversed(before) if r.get("saldo") is not None), None)
-            parser_rows = [r for n in page_numbers for r in final[n]]
-            if _balance_score(llm_rows, anchor, tolerance) <= _balance_score(parser_rows, anchor, tolerance):
+            anchor = _anchor_before(final, first)
+            current = [r for n in page_numbers for r in final[n]]
+            if _balance_score(llm_rows, anchor, tolerance) <= _balance_score(current, anchor, tolerance):
                 for n in page_numbers:
                     final[n] = []
                 final[first] = _tag(llm_rows, "cloud_llm")
-                replaced += len(page_numbers)
+                replaced_cloud += len(page_numbers)
     await _report(on_progress, len(pages))
 
     rows = [r for n in sorted(final) for r in final[n]]
@@ -980,7 +1025,8 @@ async def process_pdf(
         reasons[reason] = reasons.get(reason, 0) + 1
     logger.warning(
         f"OCR {policy}: {len(pages)} pages, {len(failures)} failed validation {reasons}, "
-        f"{replaced} replaced by cloud LLM, {len(rows)} rows, file={file_path}"
+        f"{fixed_local} fixed by local LLM, {len(remaining)} left for cloud/manual "
+        f"({replaced_cloud} replaced by cloud), {len(rows)} rows, file={file_path}"
     )
     return rows
 

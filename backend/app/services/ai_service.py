@@ -1,3 +1,4 @@
+import logging
 from collections.abc import AsyncGenerator
 
 import openai
@@ -5,7 +6,9 @@ import anthropic
 
 from app.config import get_settings
 from app.prompts.tax_expert import TAX_EXPERT_SYSTEM_PROMPT, TITLE_GENERATOR_PROMPT
+from app.services import local_llm
 
+logger = logging.getLogger(__name__)
 settings = get_settings()
 
 
@@ -88,16 +91,28 @@ async def stream_chat(
             yield chunk
 
 
+TITLE_SYSTEM = "Kamu adalah asisten yang membuat judul singkat."
+
+
 async def generate_title(message: str, ai_model: str = "openai") -> str:
     """Generate a short conversation title from the first message."""
     prompt = TITLE_GENERATOR_PROMPT.format(message=message)
+
+    if local_llm.is_enabled():
+        try:
+            raw = (await local_llm.generate(prompt, system=TITLE_SYSTEM, max_tokens=30, timeout=20)).strip()
+            title = raw.splitlines()[0].strip().strip('"\'*').strip() if raw else ""
+            if title:
+                return title[:100]
+        except Exception as e:
+            logger.warning(f"Local title generation failed, using cloud: {e}")
 
     try:
         if ai_model == "claude":
             client = _get_anthropic_client()
             response = await client.messages.create(
                 model=settings.FAST_MODEL_CLAUDE,
-                system="Kamu adalah asisten yang membuat judul singkat.",
+                system=TITLE_SYSTEM,
                 messages=[{"role": "user", "content": prompt}],
                 max_tokens=50,
             )
@@ -107,7 +122,7 @@ async def generate_title(message: str, ai_model: str = "openai") -> str:
             response = await client.chat.completions.create(
                 model=settings.FAST_MODEL_OPENAI,
                 messages=[
-                    {"role": "system", "content": "Kamu adalah asisten yang membuat judul singkat."},
+                    {"role": "system", "content": TITLE_SYSTEM},
                     {"role": "user", "content": prompt},
                 ],
                 max_tokens=50,
