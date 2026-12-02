@@ -367,3 +367,19 @@ class TestCorrection:
         assert res.status_code == 200
         assert res.json()["kredit"] is None
         assert res.json()["is_corrected"] is True
+
+
+@pytest.mark.asyncio
+async def test_job_list_includes_file_name_and_row_count(client: AsyncClient, staff_user, session_factory, tmp_path):
+    job_id = await _make_job(session_factory, staff_user, tmp_path, status="completed")
+    async with session_factory() as db:
+        for i in range(3):
+            db.add(OCRResult(ocr_job_id=job_id, row_number=i + 1, keterangan=f"r{i}"))
+        await db.commit()
+    res = await client.get("/api/v1/ocr/jobs", headers=auth_header(staff_user))
+    assert res.status_code == 200
+    job = next(j for j in res.json() if j["id"] == str(job_id))
+    assert job["file_name"] == "t.pdf"
+    assert job["result_count"] == 3
+    one = await client.get(f"/api/v1/ocr/jobs/{job_id}", headers=auth_header(staff_user))
+    assert one.json()["file_name"] == "t.pdf" and one.json()["result_count"] == 3

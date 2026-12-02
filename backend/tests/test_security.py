@@ -242,3 +242,34 @@ class TestCORS:
         res = await client.get("/api/health")
         assert res.status_code == 200
         assert res.json()["status"] == "healthy"
+
+
+@pytest.mark.asyncio
+async def test_download_endpoints_reject_token_in_query(client, staff_user):
+    """Downloads authenticate via the Authorization header only (tokens in URLs leak
+    into logs and browser history)."""
+    from tests.conftest import auth_header
+
+    token = auth_header(staff_user)["Authorization"].split()[1]
+    fake = "00000000-0000-0000-0000-000000000000"
+    for url in (
+        f"/api/v1/chat/messages/{fake}/export?format=excel&token={token}",
+        f"/api/v1/documents/{fake}/file?token={token}",
+        f"/api/v1/ocr/jobs/{fake}/export?token={token}",
+    ):
+        res = await client.get(url)
+        assert res.status_code in (401, 403), url
+        res = await client.get(url.split("?")[0], headers=auth_header(staff_user))
+        assert res.status_code == 404, url  # authenticated, resource just doesn't exist
+
+
+@pytest.mark.asyncio
+async def test_download_rejects_refresh_token(client, staff_user):
+    from app.services.auth_service import create_refresh_token
+
+    refresh = create_refresh_token(str(staff_user.id))
+    res = await client.get(
+        "/api/v1/ocr/jobs/00000000-0000-0000-0000-000000000000/export",
+        headers={"Authorization": f"Bearer {refresh}"},
+    )
+    assert res.status_code == 401

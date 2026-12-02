@@ -97,10 +97,10 @@ async def change_password(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Password lama tidak sesuai.",
         )
-    if len(data.new_password) < 6:
+    if len(data.new_password) < 8:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Password baru minimal 6 karakter.",
+            detail="Password baru minimal 8 karakter.",
         )
     current_user.password_hash = hash_password(data.new_password)
     await db.flush()

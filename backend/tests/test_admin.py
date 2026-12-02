@@ -136,3 +136,72 @@ class TestAdminSecurity:
             headers=auth_header(staff_user),
         )
         assert res.status_code == 403
+
+
+@pytest.fixture
+async def admin_user(db_session):
+    import uuid
+
+    from app.services.auth_service import hash_password
+
+    user = User(
+        id=uuid.uuid4(),
+        email=f"admin-{uuid.uuid4().hex[:6]}@test.com",
+        password_hash=hash_password("Test1234!"),
+        full_name="Test Admin",
+        role="admin",
+        is_active=True,
+    )
+    db_session.add(user)
+    await db_session.commit()
+    return user
+
+
+@pytest.mark.asyncio
+class TestSuperadminProtection:
+    """Audit #1: a plain admin must not be able to mint or touch superadmins."""
+
+    async def test_admin_cannot_create_superadmin(self, client: AsyncClient, admin_user: User):
+        res = await client.post(
+            "/api/v1/admin/users",
+            headers=auth_header(admin_user),
+            json={"email": "boss@test.com", "password": "Rahasia123", "full_name": "Boss", "role": "superadmin"},
+        )
+        assert res.status_code == 403
+
+    async def test_admin_cannot_promote_to_superadmin(self, client: AsyncClient, admin_user: User, staff_user: User):
+        res = await client.patch(
+            f"/api/v1/admin/users/{staff_user.id}", headers=auth_header(admin_user), json={"role": "superadmin"}
+        )
+        assert res.status_code == 403
+
+    async def test_admin_cannot_edit_or_delete_superadmin(
+        self, client: AsyncClient, admin_user: User, superadmin_user: User
+    ):
+        res = await client.patch(
+            f"/api/v1/admin/users/{superadmin_user.id}", headers=auth_header(admin_user), json={"is_active": False}
+        )
+        assert res.status_code == 403
+        res = await client.delete(f"/api/v1/admin/users/{superadmin_user.id}", headers=auth_header(admin_user))
+        assert res.status_code == 403
+
+    async def test_admin_can_still_manage_staff(self, client: AsyncClient, admin_user: User, staff_user: User):
+        res = await client.patch(
+            f"/api/v1/admin/users/{staff_user.id}", headers=auth_header(admin_user), json={"full_name": "Ganti Nama"}
+        )
+        assert res.status_code == 200
+
+    async def test_superadmin_can_create_superadmin(self, client: AsyncClient, superadmin_user: User):
+        res = await client.post(
+            "/api/v1/admin/users",
+            headers=auth_header(superadmin_user),
+            json={"email": "boss2@test.com", "password": "Rahasia123", "full_name": "Boss 2", "role": "superadmin"},
+        )
+        assert res.status_code == 201
+
+    async def test_kantor_pajak_can_be_cleared(self, client: AsyncClient, superadmin_user: User, staff_user: User):
+        res = await client.patch(
+            f"/api/v1/admin/users/{staff_user.id}", headers=auth_header(superadmin_user), json={"kantor_pajak": None}
+        )
+        assert res.status_code == 200
+        assert res.json()["kantor_pajak"] is None

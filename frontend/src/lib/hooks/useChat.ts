@@ -1,7 +1,7 @@
 "use client";
 
-import { useState, useCallback } from "react";
-import api, { API_URL } from "@/lib/api";
+import { useState, useCallback, useRef } from "react";
+import api, { API_URL, refreshAccessToken } from "@/lib/api";
 
 export interface FileAttachment {
   format: "excel" | "pdf";
@@ -15,6 +15,8 @@ export interface Message {
   ai_model?: string;
   files?: FileAttachment[];
   created_at: string;
+  /** Client-only: the send failed; the UI offers a retry. */
+  failed?: string;
 }
 
 export interface Conversation {
@@ -37,152 +39,187 @@ export interface DocumentInfo {
   created_at: string;
 }
 
+/** POST that streams SSE, retrying once after refreshing an expired access token. */
+async function streamRequest(url: string, body: unknown, signal: AbortSignal): Promise<Response> {
+  const doFetch = () =>
+    fetch(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${localStorage.getItem("access_token")}`,
+      },
+      body: JSON.stringify(body),
+      signal,
+    });
+  let res = await doFetch();
+  if (res.status === 401) {
+    await refreshAccessToken();
+    res = await doFetch();
+  }
+  return res;
+}
+
+function sendErrorText(err: unknown): string {
+  const msg = (err as Error)?.message || "";
+  if (msg === "Failed to fetch" || msg.includes("NetworkError")) return "Gagal terkirim (koneksi terputus)";
+  if (msg.startsWith("HTTP 5")) return "Gagal terkirim (server sedang bermasalah)";
+  if (msg.startsWith("HTTP 4")) return "Gagal terkirim (permintaan ditolak)";
+  return msg ? `Gagal terkirim (${msg})` : "Gagal terkirim";
+}
+
 export function useChat() {
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [currentConversation, setCurrentConversation] = useState<Conversation | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
   const [isStreaming, setIsStreaming] = useState(false);
   const [streamingContent, setStreamingContent] = useState("");
+  const abortRef = useRef<AbortController | null>(null);
 
-  const fetchConversations = useCallback(async (search?: string) => {
-    const params: Record<string, string> = {};
+  const fetchConversations = useCallback(async (search?: string, archived = false) => {
+    const params: Record<string, string> = { archived: String(archived) };
     if (search) params.search = search;
     const res = await api.get("/chat/conversations", { params });
     setConversations(res.data);
+    return res.data as Conversation[];
   }, []);
 
-  const createConversation = useCallback(async (aiModel: string = "claude") => {
-    const res = await api.post("/chat/conversations", { ai_model: aiModel });
-    setCurrentConversation(res.data);
+  /** Start a draft: no record is created until the first message is sent. */
+  const startNewChat = useCallback(() => {
+    setCurrentConversation(null);
     setMessages([]);
-    await fetchConversations();
-    return res.data;
-  }, [fetchConversations]);
+  }, []);
 
   const selectConversation = useCallback(async (id: string) => {
     const res = await api.get(`/chat/conversations/${id}`);
     setCurrentConversation(res.data);
     setMessages(res.data.messages || []);
+    return res.data as Conversation;
   }, []);
 
   const deleteConversation = useCallback(async (id: string) => {
     await api.delete(`/chat/conversations/${id}`);
+    setConversations((prev) => prev.filter((c) => c.id !== id));
     if (currentConversation?.id === id) {
       setCurrentConversation(null);
       setMessages([]);
     }
-    await fetchConversations();
-  }, [currentConversation, fetchConversations]);
-
-  const archiveConversation = useCallback(async (id: string) => {
-    await api.patch(`/chat/conversations/${id}`, { is_archived: true });
-    if (currentConversation?.id === id) {
-      setCurrentConversation(null);
-      setMessages([]);
-    }
-    await fetchConversations();
-  }, [currentConversation, fetchConversations]);
-
-  const attachDocument = useCallback(async (documentId: string) => {
-    if (!currentConversation) return;
-    await api.post(`/chat/conversations/${currentConversation.id}/attach`, {
-      document_id: documentId,
-    });
   }, [currentConversation]);
 
-  const sendMessage = useCallback(async (content: string, aiModel?: string) => {
-    if (!currentConversation || isStreaming) return;
+  const setArchived = useCallback(async (id: string, archived: boolean) => {
+    await api.patch(`/chat/conversations/${id}`, { is_archived: archived });
+    setConversations((prev) => prev.filter((c) => c.id !== id));
+    if (archived && currentConversation?.id === id) {
+      setCurrentConversation(null);
+      setMessages([]);
+    }
+  }, [currentConversation]);
 
-    const userMsg: Message = {
-      id: `temp-${Date.now()}`,
-      role: "user",
-      content,
-      created_at: new Date().toISOString(),
-    };
-    setMessages((prev) => [...prev, userMsg]);
+  const renameConversation = useCallback(async (id: string, title: string) => {
+    const res = await api.patch(`/chat/conversations/${id}`, { title });
+    setConversations((prev) => prev.map((c) => (c.id === id ? { ...c, title: res.data.title } : c)));
+    setCurrentConversation((prev) => (prev?.id === id ? { ...prev, title: res.data.title } : prev));
+  }, []);
+
+  const ensureConversation = useCallback(async (aiModel: string): Promise<Conversation> => {
+    if (currentConversation) return currentConversation;
+    const res = await api.post("/chat/conversations", { ai_model: aiModel });
+    setCurrentConversation(res.data);
+    return res.data;
+  }, [currentConversation]);
+
+  const stop = useCallback(() => abortRef.current?.abort(), []);
+
+  /**
+   * Send a message (creating the conversation on first send). documentIds are
+   * attached first. A failed send stays in the list marked `failed` so the
+   * user sees it and can retry instead of it vanishing silently.
+   */
+  const sendMessage = useCallback(async (content: string, aiModel: string, documentIds: string[] = [], retryOf?: string) => {
+    if (isStreaming) return;
+
+    const tempId = retryOf ?? `temp-${Date.now()}`;
+    const userMsg: Message = { id: tempId, role: "user", content, created_at: new Date().toISOString() };
+    setMessages((prev) => (retryOf ? prev.map((m) => (m.id === retryOf ? userMsg : m)) : [...prev, userMsg]));
     setIsStreaming(true);
     setStreamingContent("");
+    const controller = new AbortController();
+    abortRef.current = controller;
+    let fullContent = "";
+    let conv: Conversation | null = null;
 
     try {
-      const token = localStorage.getItem("access_token");
-      const response = await fetch(
-        `${API_URL}/api/v1/chat/conversations/${currentConversation.id}/messages`,
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({ content, ai_model: aiModel }),
-        }
+      conv = await ensureConversation(aiModel);
+      for (const docId of documentIds) {
+        await api.post(`/chat/conversations/${conv.id}/attach`, { document_id: docId });
+      }
+
+      const response = await streamRequest(
+        `${API_URL}/api/v1/chat/conversations/${conv.id}/messages`,
+        { content, ai_model: aiModel },
+        controller.signal
       );
-
-      if (!response.ok) throw new Error("Failed to send message");
-
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const reader = response.body?.getReader();
-      if (!reader) throw new Error("No reader available");
+      if (!reader) throw new Error("stream tidak tersedia");
 
       const decoder = new TextDecoder();
-      let fullContent = "";
+      let buffer = "";
       let generatedFiles: FileAttachment[] = [];
+
+      const handleLine = (line: string) => {
+        if (!line.startsWith("data: ")) return;
+        const data = line.slice(6);
+        if (data === "[DONE]") return;
+        if (data.startsWith("[ERROR]")) throw new Error(data.slice(8).trim() || "AI gagal menjawab");
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(data);
+        } catch {
+          parsed = data; // plain-text chunk
+        }
+        if (parsed && typeof parsed === "object" && (parsed as { type?: string }).type === "files") {
+          generatedFiles = (parsed as { files?: FileAttachment[] }).files || [];
+        } else if (typeof parsed === "string") {
+          fullContent += parsed;
+          setStreamingContent(fullContent);
+        }
+      };
 
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
-
-        const chunk = decoder.decode(value, { stream: true });
-        const lines = chunk.split("\n");
-
-        for (const line of lines) {
-          if (line.startsWith("data: ")) {
-            const data = line.slice(6);
-            if (data === "[DONE]") continue;
-            if (data.startsWith("[ERROR]")) {
-              throw new Error(data.slice(8));
-            }
-            try {
-              const parsed = JSON.parse(data);
-              // Check if this is a file event
-              if (parsed && typeof parsed === "object" && parsed.type === "files") {
-                generatedFiles = parsed.files || [];
-              } else if (typeof parsed === "string") {
-                fullContent += parsed;
-                setStreamingContent(fullContent);
-              } else {
-                fullContent += data;
-                setStreamingContent(fullContent);
-              }
-            } catch {
-              fullContent += data;
-              setStreamingContent(fullContent);
-            }
-          }
-        }
+        // Network chunks can split an SSE line in two: only parse complete lines
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split("\n");
+        buffer = lines.pop() ?? "";
+        lines.forEach(handleLine);
       }
+      buffer += decoder.decode();
+      if (buffer) handleLine(buffer);
 
-      setStreamingContent("");
-
-      // Refresh conversation to get real message IDs from DB (needed for export buttons)
-      const refreshRes = await api.get(`/chat/conversations/${currentConversation.id}`);
+      const refreshRes = await api.get(`/chat/conversations/${conv.id}`);
       const dbMessages: Message[] = refreshRes.data.messages || [];
-
-      // If files were generated via SSE, attach them to the last assistant message
       if (generatedFiles.length > 0 && dbMessages.length > 0) {
         const lastMsg = dbMessages[dbMessages.length - 1];
-        if (lastMsg.role === "assistant") {
-          lastMsg.files = generatedFiles;
-        }
+        if (lastMsg.role === "assistant") lastMsg.files = generatedFiles;
       }
       setMessages(dbMessages);
-
-      await fetchConversations();
+      setCurrentConversation(refreshRes.data);
     } catch (error) {
-      console.error("Chat error:", error);
-      setStreamingContent("");
+      const aborted = (error as Error)?.name === "AbortError";
+      if (aborted && conv) {
+        // Keep what was received; the server stores the partial answer or nothing
+        const refreshRes = await api.get(`/chat/conversations/${conv.id}`).catch(() => null);
+        if (refreshRes) setMessages(refreshRes.data.messages || []);
+      } else {
+        setMessages((prev) => prev.map((m) => (m.id === tempId ? { ...m, failed: sendErrorText(error) } : m)));
+      }
     } finally {
+      setStreamingContent("");
       setIsStreaming(false);
+      abortRef.current = null;
     }
-  }, [currentConversation, isStreaming, fetchConversations]);
+  }, [isStreaming, ensureConversation]);
 
   return {
     conversations,
@@ -191,11 +228,12 @@ export function useChat() {
     isStreaming,
     streamingContent,
     fetchConversations,
-    createConversation,
+    startNewChat,
     selectConversation,
     deleteConversation,
-    archiveConversation,
-    attachDocument,
+    setArchived,
+    renameConversation,
     sendMessage,
+    stop,
   };
 }

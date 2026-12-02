@@ -5,7 +5,7 @@ from pathlib import Path
 import aiofiles
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, status
 from fastapi.responses import FileResponse
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -118,7 +118,7 @@ async def scan_document(
     # Commit before waking the worker, otherwise it may look before the row is visible
     await db.commit()
     notify_new_job()
-    return ocr_job
+    return _job_response(ocr_job, document.file_name, 0)
 
 
 async def _run_in_thread(fn, *args):
@@ -126,18 +126,34 @@ async def _run_in_thread(fn, *args):
     return await asyncio.to_thread(fn, *args)
 
 
+def _job_query(user_id: uuid.UUID):
+    counts = (
+        select(OCRResult.ocr_job_id, func.count(OCRResult.id).label("n"))
+        .group_by(OCRResult.ocr_job_id)
+        .subquery()
+    )
+    return (
+        select(OCRJob, Document.file_name, func.coalesce(counts.c.n, 0))
+        .join(Document, OCRJob.document_id == Document.id)
+        .outerjoin(counts, counts.c.ocr_job_id == OCRJob.id)
+        .where(OCRJob.user_id == user_id)
+    )
+
+
+def _job_response(job: OCRJob, file_name: str | None, result_count: int) -> OCRJobResponse:
+    return OCRJobResponse.model_validate(job).model_copy(
+        update={"file_name": file_name, "result_count": int(result_count or 0)}
+    )
+
+
 @router.get("/jobs", response_model=list[OCRJobResponse])
 async def list_ocr_jobs(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """List all OCR jobs for the current user."""
-    result = await db.execute(
-        select(OCRJob)
-        .where(OCRJob.user_id == current_user.id)
-        .order_by(OCRJob.created_at.desc())
-    )
-    return result.scalars().all()
+    """List all OCR jobs for the current user, with file name and row count."""
+    rows = await db.execute(_job_query(current_user.id).order_by(OCRJob.created_at.desc()))
+    return [_job_response(job, name, n) for job, name, n in rows.all()]
 
 
 @router.get("/jobs/{job_id}", response_model=OCRJobResponse)
@@ -147,13 +163,10 @@ async def get_ocr_job(
     current_user: User = Depends(get_current_user),
 ):
     """Get OCR job details."""
-    result = await db.execute(
-        select(OCRJob).where(OCRJob.id == job_id, OCRJob.user_id == current_user.id)
-    )
-    job = result.scalar_one_or_none()
-    if not job:
+    row = (await db.execute(_job_query(current_user.id).where(OCRJob.id == job_id))).first()
+    if not row:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
-    return job
+    return _job_response(*row)
 
 
 @router.get("/jobs/{job_id}/results", response_model=list[OCRResultResponse])
@@ -220,23 +233,11 @@ async def update_ocr_result(
 @router.get("/jobs/{job_id}/export")
 async def export_ocr_to_excel(
     job_id: uuid.UUID,
-    token: str | None = None,
     db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
-    """Export OCR results to Excel file. Accepts token via query param for browser download."""
-    from app.services.auth_service import decode_token, get_user_by_id
-
-    if not token:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Token required")
-
-    try:
-        payload = decode_token(token)
-    except Exception:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token")
-
-    user = await get_user_by_id(db, payload.get("sub", ""))
-    if not user:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found")
+    """Export OCR results to Excel. Auth via the Authorization header (fetched as a blob)."""
+    user = current_user
 
     # Get job
     job_result = await db.execute(

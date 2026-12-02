@@ -1,281 +1,318 @@
 "use client";
 
 import { useState } from "react";
-import {
-  User,
-  Lock,
-  Building2,
-  Mail,
-  Shield,
-  Calendar,
-  CheckCircle2,
-  AlertCircle,
-  Loader2,
-} from "lucide-react";
+import { Check, LogOut, Lock, Monitor, Sun, UserRound } from "lucide-react";
+import api from "@/lib/api";
+import { useAuth } from "@/lib/auth-context";
+import { initials, roleLabel } from "@/lib/roles";
+import { applyTheme, getTheme, type ThemeChoice } from "@/lib/theme";
+import { cn } from "@/lib/utils";
+import { errorMessage, useToast } from "@/components/common/Toast";
+import { LogoutDialog } from "@/components/layout/LogoutDialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { useAuth } from "@/lib/auth-context";
-import api from "@/lib/api";
+
+const SECTIONS = [
+  { id: "profil", label: "Profil", icon: UserRound },
+  { id: "keamanan", label: "Keamanan", icon: Lock },
+  { id: "tampilan", label: "Tampilan", icon: Sun },
+  { id: "sesi", label: "Keluar", icon: LogOut },
+];
+
+function strength(pw: string): { score: number; label: string } {
+  let s = 0;
+  if (pw.length >= 8) s++;
+  if (pw.length >= 12) s++;
+  if (/[a-zA-Z]/.test(pw) && /\d/.test(pw)) s++;
+  if (/[^a-zA-Z0-9]/.test(pw) || (/[a-z]/.test(pw) && /[A-Z]/.test(pw))) s++;
+  return { score: s, label: ["Terlalu lemah", "Lemah", "Cukup", "Kuat", "Sangat kuat"][s] };
+}
 
 export default function SettingsPage() {
   const { user, refreshUser } = useAuth();
+  const toast = useToast();
 
-  // Profile form
   const [fullName, setFullName] = useState(user?.full_name || "");
   const [kantorPajak, setKantorPajak] = useState(user?.kantor_pajak || "");
   const [profileSaving, setProfileSaving] = useState(false);
-  const [profileMsg, setProfileMsg] = useState<{ type: "success" | "error"; text: string } | null>(null);
+  const [profileSaved, setProfileSaved] = useState(false);
 
-  // Password form
   const [currentPassword, setCurrentPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [passwordSaving, setPasswordSaving] = useState(false);
-  const [passwordMsg, setPasswordMsg] = useState<{ type: "success" | "error"; text: string } | null>(null);
+  const [passwordError, setPasswordError] = useState<string | null>(null);
 
-  const handleProfileSave = async () => {
+  const [theme, setTheme] = useState<ThemeChoice>(() => (typeof window === "undefined" ? "light" : getTheme()));
+  const [logoutOpen, setLogoutOpen] = useState(false);
+
+  const profileDirty = fullName.trim() !== (user?.full_name || "") || kantorPajak.trim() !== (user?.kantor_pajak || "");
+  const pw = strength(newPassword);
+  const pwTooShort = newPassword.length > 0 && newPassword.length < 8;
+  const pwMismatch = confirmPassword.length > 0 && confirmPassword !== newPassword;
+  const canChangePw = !!currentPassword && newPassword.length >= 8 && confirmPassword === newPassword && !passwordSaving;
+
+  const saveProfile = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!fullName.trim()) return;
     setProfileSaving(true);
-    setProfileMsg(null);
     try {
-      await api.patch("/auth/me", {
-        full_name: fullName,
-        kantor_pajak: kantorPajak || null,
-      });
-      if (refreshUser) await refreshUser();
-      setProfileMsg({ type: "success", text: "Profil berhasil diperbarui." });
-    } catch (err: unknown) {
-      const axiosErr = err as { response?: { data?: { detail?: string } } };
-      setProfileMsg({ type: "error", text: axiosErr.response?.data?.detail || "Gagal menyimpan profil." });
+      await api.patch("/auth/me", { full_name: fullName.trim(), kantor_pajak: kantorPajak.trim() || null });
+      await refreshUser();
+      setProfileSaved(true);
+      setTimeout(() => setProfileSaved(false), 2500);
+    } catch (err) {
+      toast(errorMessage(err, "Gagal menyimpan profil."), "error");
     } finally {
       setProfileSaving(false);
     }
   };
 
-  const handlePasswordChange = async () => {
-    setPasswordMsg(null);
-    if (newPassword !== confirmPassword) {
-      setPasswordMsg({ type: "error", text: "Konfirmasi password tidak cocok." });
-      return;
-    }
-    if (newPassword.length < 6) {
-      setPasswordMsg({ type: "error", text: "Password baru minimal 6 karakter." });
-      return;
-    }
+  const changePassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!canChangePw) return;
     setPasswordSaving(true);
+    setPasswordError(null);
     try {
-      await api.post("/auth/me/password", {
-        current_password: currentPassword,
-        new_password: newPassword,
-      });
+      await api.post("/auth/me/password", { current_password: currentPassword, new_password: newPassword });
       setCurrentPassword("");
       setNewPassword("");
       setConfirmPassword("");
-      setPasswordMsg({ type: "success", text: "Password berhasil diubah." });
-    } catch (err: unknown) {
-      const axiosErr = err as { response?: { data?: { detail?: string } } };
-      setPasswordMsg({ type: "error", text: axiosErr.response?.data?.detail || "Gagal mengubah password." });
+      toast("Password berhasil diubah.", "success");
+    } catch (err) {
+      setPasswordError(errorMessage(err, "Gagal mengubah password."));
     } finally {
       setPasswordSaving(false);
     }
   };
 
-  const formatDate = (dateStr?: string) => {
-    if (!dateStr) return "-";
-    return new Date(dateStr).toLocaleDateString("id-ID", {
-      day: "numeric",
-      month: "long",
-      year: "numeric",
-    });
+  const pickTheme = (t: ThemeChoice) => {
+    setTheme(t);
+    applyTheme(t);
   };
 
+  const joined = user?.created_at
+    ? new Date(user.created_at).toLocaleDateString("id-ID", { day: "numeric", month: "long", year: "numeric" })
+    : null;
+
   return (
-    <div className="flex h-full flex-col overflow-hidden">
-      {/* Header */}
-      <div className="flex shrink-0 items-center border-b bg-card px-4 sm:px-6 h-14">
-        <div>
-          <h2 className="text-base sm:text-lg font-semibold text-foreground">Pengaturan</h2>
-          <p className="text-xs text-muted-foreground">Kelola profil dan keamanan akun Anda</p>
+    <div className="h-full overflow-y-auto scroll-smooth">
+      <div className="mx-auto flex max-w-[1120px] flex-col gap-[22px] px-4 py-6 sm:px-8 sm:py-7">
+        <div className="flex flex-col gap-1">
+          <h1 className="text-[24px] font-extrabold tracking-tight sm:text-[28px]">Pengaturan</h1>
+          <span className="text-sm text-muted-foreground">Profil, keamanan, tampilan, dan sesi login.</span>
         </div>
-      </div>
 
-      <div className="flex-1 overflow-auto">
-        <div className="mx-auto max-w-4xl p-4 sm:p-6 space-y-4 sm:space-y-6">
+        <div className="flex flex-wrap items-start gap-5">
+          <nav aria-label="Bagian pengaturan" className="sticky top-0 hidden w-[220px] shrink-0 flex-col gap-1 lg:flex">
+            {SECTIONS.map((s) => (
+              <a
+                key={s.id}
+                href={`#${s.id}`}
+                className="flex h-11 items-center gap-2.5 rounded-xl px-3.5 text-sm font-semibold text-[#334155] hover:bg-card dark:text-foreground"
+              >
+                <s.icon className="size-[18px] text-primary" />
+                {s.label}
+              </a>
+            ))}
+          </nav>
 
-          {/* Profile Card */}
-          <div className="rounded-xl border bg-card overflow-hidden">
-            <div className="flex items-center gap-3 px-4 sm:px-6 py-3 sm:py-4 border-b bg-muted/30">
-              <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-primary/10 text-primary">
-                <User className="h-4 w-4" />
-              </div>
-              <div>
-                <h3 className="text-sm font-semibold">Informasi Profil</h3>
-                <p className="text-xs text-muted-foreground">Perbarui nama dan informasi kantor Anda</p>
-              </div>
-            </div>
-
-            <div className="p-4 sm:p-6 space-y-4">
-              {/* Avatar + Info summary */}
-              <div className="flex items-center gap-3 sm:gap-4 pb-4 border-b border-border/40">
-                <div className="flex h-12 w-12 sm:h-14 sm:w-14 items-center justify-center rounded-full bg-primary text-primary-foreground text-lg font-bold shrink-0">
-                  {user?.full_name?.charAt(0)?.toUpperCase() || "U"}
-                </div>
-                <div className="flex-1 min-w-0">
-                  <p className="text-sm font-semibold truncate">{user?.full_name}</p>
-                  <div className="flex flex-wrap items-center gap-2 sm:gap-3 mt-1">
-                    <span className="flex items-center gap-1 text-xs text-muted-foreground">
-                      <Mail className="h-3 w-3" />
-                      <span className="truncate max-w-37.5 sm:max-w-none">{user?.email}</span>
-                    </span>
-                    <span className="flex items-center gap-1 text-xs text-muted-foreground">
-                      <Shield className="h-3 w-3" />
-                      {user?.role === "admin" ? "Administrator" : "Staff"}
-                    </span>
-                  </div>
+          <div className="flex min-w-0 max-w-[820px] flex-[999_1_480px] flex-col gap-[18px]">
+            <section id="profil" className="scroll-mt-4 overflow-hidden rounded-[22px] border bg-card">
+              <div className="flex flex-wrap items-center gap-[18px] bg-navy p-6 text-white">
+                <span className="flex size-[68px] items-center justify-center rounded-full bg-gold text-2xl font-extrabold text-[#0F1B2D]">
+                  {initials(user?.full_name)}
+                </span>
+                <div className="flex min-w-0 flex-1 flex-col gap-1.5">
+                  <strong className="truncate text-xl">{user?.full_name}</strong>
+                  <span className="flex flex-wrap items-center gap-2 text-[13px] text-navy-muted">
+                    <span className="rounded-full bg-gold/[0.18] px-[9px] py-[3px] font-bold text-gold">{roleLabel(user?.role)}</span>
+                    <span className="break-all">{user?.email}</span>
+                    {joined && <span>· bergabung {joined}</span>}
+                  </span>
                 </div>
               </div>
-
-              {/* Editable fields */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div className="space-y-1.5">
-                  <label className="text-xs font-medium text-muted-foreground">Nama Lengkap</label>
+              <form onSubmit={saveProfile} className="grid grid-cols-1 gap-4 p-6 sm:grid-cols-2">
+                <div className="flex flex-col gap-1.5">
+                  <label htmlFor="set-name" className="text-sm font-semibold">
+                    Nama lengkap
+                  </label>
+                  <Input id="set-name" value={fullName} onChange={(e) => setFullName(e.target.value)} maxLength={100} required />
+                </div>
+                <div className="flex flex-col gap-1.5">
+                  <label htmlFor="set-kpp" className="text-sm font-semibold">
+                    Kantor pajak <span className="font-medium text-muted-foreground">(opsional)</span>
+                  </label>
                   <Input
-                    value={fullName}
-                    onChange={(e) => setFullName(e.target.value)}
-                    placeholder="Nama lengkap"
+                    id="set-kpp"
+                    value={kantorPajak}
+                    onChange={(e) => setKantorPajak(e.target.value)}
+                    placeholder="KPP Pratama Jakarta Selatan"
+                    maxLength={200}
                   />
                 </div>
-                <div className="space-y-1.5">
-                  <label className="text-xs font-medium text-muted-foreground">Kantor Pajak</label>
-                  <div className="relative">
-                    <Building2 className="absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted-foreground" />
+                <div className="flex items-center justify-end gap-3 sm:col-span-2">
+                  {profileSaved && (
+                    <span className="inline-flex items-center gap-1.5 text-[13px] font-semibold text-credit" role="status">
+                      <Check className="size-4" />
+                      Tersimpan
+                    </span>
+                  )}
+                  <Button type="submit" disabled={!profileDirty || profileSaving || !fullName.trim()}>
+                    {profileSaving ? "Menyimpan..." : "Simpan profil"}
+                  </Button>
+                </div>
+              </form>
+            </section>
+
+            <section id="keamanan" className="scroll-mt-4 rounded-[22px] border bg-card p-6">
+              <form onSubmit={changePassword} className="flex flex-col gap-4">
+                <div className="flex flex-col gap-1">
+                  <h2 className="text-lg font-extrabold">Ubah password</h2>
+                  <span className="text-sm text-muted-foreground">Minimal 8 karakter, campuran huruf dan angka.</span>
+                </div>
+                {passwordError && (
+                  <p role="alert" className="rounded-xl bg-debit-soft px-3.5 py-2.5 text-sm font-semibold text-debit">
+                    {passwordError}
+                  </p>
+                )}
+                <div className="grid grid-cols-1 gap-3.5 md:grid-cols-3">
+                  <div className="flex flex-col gap-1.5">
+                    <label htmlFor="pw-old" className="text-sm font-semibold">
+                      Password saat ini
+                    </label>
                     <Input
-                      value={kantorPajak}
-                      onChange={(e) => setKantorPajak(e.target.value)}
-                      placeholder="Contoh: KPP Pratama Jakarta Selatan"
-                      className="pl-9"
+                      id="pw-old"
+                      type="password"
+                      autoComplete="current-password"
+                      value={currentPassword}
+                      onChange={(e) => setCurrentPassword(e.target.value)}
                     />
                   </div>
-                </div>
-              </div>
-
-              {/* Read-only fields */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div className="space-y-1.5">
-                  <label className="text-xs font-medium text-muted-foreground">Email</label>
-                  <Input value={user?.email || ""} readOnly className="bg-muted/50 cursor-not-allowed" />
-                </div>
-                <div className="space-y-1.5">
-                  <label className="text-xs font-medium text-muted-foreground">Bergabung Sejak</label>
-                  <div className="relative">
-                    <Calendar className="absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted-foreground" />
+                  <div className="flex flex-col gap-1.5">
+                    <label htmlFor="pw-new" className="text-sm font-semibold">
+                      Password baru
+                    </label>
                     <Input
-                      value={formatDate((user as unknown as Record<string, string>)?.created_at)}
-                      readOnly
-                      className="bg-muted/50 cursor-not-allowed pl-9"
+                      id="pw-new"
+                      type="password"
+                      autoComplete="new-password"
+                      value={newPassword}
+                      onChange={(e) => setNewPassword(e.target.value)}
+                      aria-invalid={pwTooShort || undefined}
+                      aria-describedby="pw-new-help"
                     />
+                    {newPassword && (
+                      <>
+                        <span className="flex gap-1" aria-hidden="true">
+                          {[0, 1, 2, 3].map((i) => (
+                            <span
+                              key={i}
+                              className={cn(
+                                "h-[5px] flex-1 rounded-full",
+                                i < pw.score ? (pw.score >= 3 ? "bg-[#0B7A43]" : pw.score === 2 ? "bg-gold" : "bg-destructive") : "bg-border"
+                              )}
+                            />
+                          ))}
+                        </span>
+                        <span
+                          id="pw-new-help"
+                          className={cn("text-xs font-bold", pw.score >= 3 ? "text-credit" : pw.score === 2 ? "text-warn" : "text-debit")}
+                        >
+                          {pwTooShort ? "Minimal 8 karakter." : pw.label}
+                        </span>
+                      </>
+                    )}
+                  </div>
+                  <div className="flex flex-col gap-1.5">
+                    <label htmlFor="pw-conf" className="text-sm font-semibold">
+                      Ulangi password baru
+                    </label>
+                    <Input
+                      id="pw-conf"
+                      type="password"
+                      autoComplete="new-password"
+                      value={confirmPassword}
+                      onChange={(e) => setConfirmPassword(e.target.value)}
+                      aria-invalid={pwMismatch || undefined}
+                    />
+                    {pwMismatch && <span className="text-xs font-semibold text-debit">Belum sama dengan password baru.</span>}
                   </div>
                 </div>
-              </div>
-
-              {profileMsg && (
-                <div className={`flex items-center gap-2 rounded-lg px-3 py-2 text-xs ${
-                  profileMsg.type === "success"
-                    ? "bg-green-50 text-green-700 border border-green-200"
-                    : "bg-red-50 text-red-700 border border-red-200"
-                }`}>
-                  {profileMsg.type === "success"
-                    ? <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-                    : <AlertCircle className="h-3.5 w-3.5 shrink-0" />}
-                  {profileMsg.text}
+                <div className="flex justify-end">
+                  <Button type="submit" variant="outline" disabled={!canChangePw}>
+                    {passwordSaving ? "Mengubah..." : "Ubah password"}
+                  </Button>
                 </div>
-              )}
+              </form>
+            </section>
 
-              <div className="flex justify-end">
-                <Button
-                  size="sm"
-                  onClick={handleProfileSave}
-                  disabled={profileSaving || !fullName.trim()}
-                >
-                  {profileSaving && <Loader2 className="h-3.5 w-3.5 mr-2 animate-spin" />}
-                  Simpan Profil
-                </Button>
+            <section id="tampilan" className="flex scroll-mt-4 flex-col gap-3.5 rounded-[22px] border bg-card p-6">
+              <h2 className="text-lg font-extrabold">Tampilan</h2>
+              <div role="radiogroup" aria-label="Tema" className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                {(
+                  [
+                    ["light", "Terang"],
+                    ["dark", "Gelap"],
+                    ["system", "Ikuti sistem"],
+                  ] as [ThemeChoice, string][]
+                ).map(([value, label]) => (
+                  <label
+                    key={value}
+                    className={cn(
+                      "flex cursor-pointer flex-col gap-2.5 rounded-2xl p-3",
+                      theme === value ? "border-2 border-primary bg-secondary/50" : "border-[1.5px]"
+                    )}
+                  >
+                    {value === "light" ? (
+                      <span className="flex h-16 gap-1.5 rounded-[10px] border border-[#E2E8F0] bg-[#F4F6FA] p-2">
+                        <span className="w-[22%] rounded-[5px] bg-[#0B2545]" />
+                        <span className="flex-1 rounded-[5px] bg-white" />
+                      </span>
+                    ) : value === "dark" ? (
+                      <span className="flex h-16 gap-1.5 rounded-[10px] bg-[#0A1626] p-2">
+                        <span className="w-[22%] rounded-[5px] bg-[#13315C]" />
+                        <span className="flex-1 rounded-[5px] bg-[#16233A]" />
+                      </span>
+                    ) : (
+                      <span className="flex h-16 overflow-hidden rounded-[10px] border border-[#E2E8F0]">
+                        <span className="flex-1 bg-[#F4F6FA]" />
+                        <span className="flex-1 bg-[#0A1626]" />
+                      </span>
+                    )}
+                    <span className="flex items-center gap-2 text-sm font-bold">
+                      <input
+                        type="radio"
+                        name="theme"
+                        value={value}
+                        checked={theme === value}
+                        onChange={() => pickTheme(value)}
+                        className="accent-primary"
+                      />
+                      {value === "system" && <Monitor className="size-4 text-muted-foreground" />}
+                      {label}
+                    </span>
+                  </label>
+                ))}
               </div>
-            </div>
+            </section>
+
+            <section id="sesi" className="flex scroll-mt-4 flex-wrap items-center gap-4 rounded-[22px] border bg-card p-6">
+              <div className="flex min-w-[240px] flex-1 flex-col gap-1">
+                <h2 className="text-lg font-extrabold">Keluar</h2>
+                <span className="text-sm text-muted-foreground">
+                  Keluar dari perangkat ini. Scan yang sedang berjalan tetap diproses di server.
+                </span>
+              </div>
+              <Button variant="destructive" onClick={() => setLogoutOpen(true)}>
+                <LogOut />
+                Keluar
+              </Button>
+            </section>
           </div>
-
-          {/* Password Card */}
-          <div className="rounded-xl border bg-card overflow-hidden">
-            <div className="flex items-center gap-3 px-4 sm:px-6 py-3 sm:py-4 border-b bg-muted/30">
-              <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-orange-100 text-orange-600">
-                <Lock className="h-4 w-4" />
-              </div>
-              <div>
-                <h3 className="text-sm font-semibold">Ubah Password</h3>
-                <p className="text-xs text-muted-foreground">Pastikan password baru minimal 6 karakter</p>
-              </div>
-            </div>
-
-            <div className="p-4 sm:p-6 space-y-4">
-              <div className="space-y-1.5">
-                <label className="text-xs font-medium text-muted-foreground">Password Saat Ini</label>
-                <Input
-                  type="password"
-                  value={currentPassword}
-                  onChange={(e) => setCurrentPassword(e.target.value)}
-                  placeholder="Masukkan password saat ini"
-                />
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div className="space-y-1.5">
-                  <label className="text-xs font-medium text-muted-foreground">Password Baru</label>
-                  <Input
-                    type="password"
-                    value={newPassword}
-                    onChange={(e) => setNewPassword(e.target.value)}
-                    placeholder="Minimal 6 karakter"
-                  />
-                </div>
-                <div className="space-y-1.5">
-                  <label className="text-xs font-medium text-muted-foreground">Konfirmasi Password Baru</label>
-                  <Input
-                    type="password"
-                    value={confirmPassword}
-                    onChange={(e) => setConfirmPassword(e.target.value)}
-                    placeholder="Ulangi password baru"
-                  />
-                </div>
-              </div>
-
-              {passwordMsg && (
-                <div className={`flex items-center gap-2 rounded-lg px-3 py-2 text-xs ${
-                  passwordMsg.type === "success"
-                    ? "bg-green-50 text-green-700 border border-green-200"
-                    : "bg-red-50 text-red-700 border border-red-200"
-                }`}>
-                  {passwordMsg.type === "success"
-                    ? <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-                    : <AlertCircle className="h-3.5 w-3.5 shrink-0" />}
-                  {passwordMsg.text}
-                </div>
-              )}
-
-              <div className="flex justify-end">
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={handlePasswordChange}
-                  disabled={passwordSaving || !currentPassword || !newPassword || !confirmPassword}
-                >
-                  {passwordSaving && <Loader2 className="h-3.5 w-3.5 mr-2 animate-spin" />}
-                  Ubah Password
-                </Button>
-              </div>
-            </div>
-          </div>
-
         </div>
       </div>
+      <LogoutDialog open={logoutOpen} onOpenChange={setLogoutOpen} />
     </div>
   );
 }

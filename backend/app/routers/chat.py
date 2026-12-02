@@ -299,29 +299,19 @@ async def attach_document(
 async def export_message(
     message_id: uuid.UUID,
     format: str = "excel",
-    token: str | None = None,
     db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
-    """Export an assistant message to Excel or PDF. Token via query param for browser download."""
+    """Export an assistant message to Excel or PDF. Auth via the Authorization header
+    (the client fetches it as a blob), so access tokens never appear in URLs and
+    refresh tokens / deactivated users are rejected like everywhere else."""
     from pathlib import Path
     from fastapi.responses import FileResponse
-    from app.services.auth_service import decode_token, get_user_by_id
     from app.services.export_service import export_chat_to_excel, export_chat_to_pdf
     from app.config import get_settings
 
     settings = get_settings()
-
-    if not token:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Token required")
-
-    try:
-        payload = decode_token(token)
-    except Exception:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token")
-
-    user = await get_user_by_id(db, payload.get("sub", ""))
-    if not user:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found")
+    user = current_user
 
     # Get message and verify it belongs to user's conversation
     result = await db.execute(

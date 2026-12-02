@@ -1,198 +1,190 @@
 "use client";
 
-import { useState } from "react";
-import { MessageSquare, Plus, Trash2, Archive, Search, X } from "lucide-react";
-import { Button } from "@/components/ui/button";
-import {
-  Dialog,
-  DialogContent,
-  DialogHeader,
-  DialogTitle,
-  DialogDescription,
-  DialogFooter,
-  DialogClose,
-} from "@/components/ui/dialog";
+import { Fragment, useState } from "react";
+import { Archive, ArchiveRestore, MoreVertical, Pencil, Plus, Search, Trash2, X } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { dayGroup, shortWhen } from "@/lib/format";
 import type { Conversation } from "@/lib/hooks/useChat";
+import { modelLabel } from "./ModelSelector";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 
 interface ConversationListProps {
   conversations: Conversation[];
+  loading: boolean;
   currentId?: string;
+  tab: "active" | "archived";
+  onTabChange: (t: "active" | "archived") => void;
   onSelect: (id: string) => void;
   onNew: () => void;
-  onDelete: (id: string) => void;
-  onArchive?: (id: string) => void;
-  onSearch?: (query: string) => void;
-  open?: boolean;
-  onClose?: () => void;
+  onRename: (c: Conversation) => void;
+  onArchive: (c: Conversation, archived: boolean) => void;
+  onDelete: (c: Conversation) => void;
+  onSearch: (q: string) => void;
+  open: boolean;
+  onClose: () => void;
 }
 
-export default function ConversationList({
-  conversations,
-  currentId,
-  onSelect,
-  onNew,
-  onDelete,
-  onArchive,
-  onSearch,
-  open,
-  onClose,
-}: ConversationListProps) {
-  const [searchQuery, setSearchQuery] = useState("");
-  const [deleteTarget, setDeleteTarget] = useState<Conversation | null>(null);
+export default function ConversationList(props: ConversationListProps) {
+  const { conversations, loading, currentId, tab, onTabChange, onSelect, onNew, onRename, onArchive, onDelete, onSearch, open, onClose } =
+    props;
+  const [query, setQuery] = useState("");
 
-  const handleSearch = (value: string) => {
-    setSearchQuery(value);
-    onSearch?.(value);
-  };
-
-  const handleConfirmDelete = () => {
-    if (deleteTarget) {
-      onDelete(deleteTarget.id);
-      setDeleteTarget(null);
-    }
-  };
-
-  const handleSelect = (id: string) => {
-    onSelect(id);
-    onClose?.();
-  };
-
-  const handleNew = () => {
-    onNew();
-    onClose?.();
-  };
-
-  const sidebarContent = (
-    <>
-      <div className="flex shrink-0 items-center justify-between border-b px-4 h-12">
-        <h3 className="text-sm font-semibold">Percakapan</h3>
-        <div className="flex items-center gap-1">
-          <Button variant="ghost" size="icon" onClick={handleNew} className="h-8 w-8">
-            <Plus className="h-4 w-4" />
-          </Button>
-          {onClose && (
-            <Button variant="ghost" size="icon" onClick={onClose} className="h-8 w-8 sm:hidden">
-              <X className="h-4 w-4" />
-            </Button>
-          )}
-        </div>
-      </div>
-
-      {/* Search */}
-      <div className="shrink-0 px-3 py-2 border-b">
-        <div className="flex items-center gap-2 rounded-lg bg-muted/50 px-2.5 py-1.5">
-          <Search className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
-          <input
-            type="text"
-            placeholder="Cari percakapan..."
-            value={searchQuery}
-            onChange={(e) => handleSearch(e.target.value)}
-            className="flex-1 bg-transparent text-xs outline-none placeholder:text-muted-foreground"
-          />
-        </div>
-      </div>
-
-      {/* List */}
-      <div className="flex-1 overflow-y-auto">
-        <div className="space-y-1 p-2">
-          {conversations.length === 0 ? (
-            <p className="px-3 py-8 text-center text-sm text-muted-foreground">
-              {searchQuery ? "Tidak ditemukan." : "Belum ada percakapan."}
-              <br />
-              {!searchQuery && "Mulai chat baru!"}
-            </p>
-          ) : (
-            conversations.map((conv) => (
-              <div
-                key={conv.id}
-                className={cn(
-                  "group flex items-center gap-2 rounded-lg px-3 py-2.5 cursor-pointer transition-colors",
-                  conv.id === currentId
-                    ? "bg-primary/10 text-primary"
-                    : "hover:bg-muted text-foreground"
-                )}
-                onClick={() => handleSelect(conv.id)}
-              >
-                <MessageSquare className="h-4 w-4 shrink-0" />
-                <div className="flex-1 min-w-0">
-                  <p className="text-sm truncate">{conv.title || "Percakapan Baru"}</p>
-                  <p className="text-[11px] text-muted-foreground">
-                    {new Date(conv.updated_at).toLocaleDateString("id-ID", {
-                      day: "numeric",
-                      month: "short",
-                      year: "numeric",
-                    })}
-                  </p>
-                </div>
-                <div className="hidden group-hover:flex items-center gap-0.5">
-                  {onArchive && (
-                    <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onArchive(conv.id);
-                      }}
-                      className="p-1 rounded text-muted-foreground hover:text-foreground"
-                      title="Arsipkan"
-                    >
-                      <Archive className="h-3.5 w-3.5" />
-                    </button>
-                  )}
-                  <button
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setDeleteTarget(conv);
-                    }}
-                    className="p-1 rounded text-muted-foreground hover:text-destructive"
-                    title="Hapus"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-              </div>
-            ))
-          )}
-        </div>
-      </div>
-
-      {/* Delete confirmation modal */}
-      <Dialog open={!!deleteTarget} onOpenChange={(o) => !o && setDeleteTarget(null)}>
-        <DialogContent showCloseButton={false}>
-          <DialogHeader>
-            <DialogTitle>Hapus Percakapan</DialogTitle>
-            <DialogDescription>
-              Apakah Anda yakin ingin menghapus percakapan &quot;{deleteTarget?.title || "Percakapan Baru"}&quot;? Tindakan ini tidak dapat dibatalkan.
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <DialogClose render={<Button variant="outline" size="sm" />}>
-              Batal
-            </DialogClose>
-            <Button variant="destructive" size="sm" onClick={handleConfirmDelete}>
-              Hapus
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-    </>
-  );
-
+  let lastGroup = "";
   return (
     <>
-      {/* Desktop sidebar - always visible */}
-      <div className="hidden sm:flex h-full w-72 flex-col border-r bg-card overflow-hidden">
-        {sidebarContent}
-      </div>
-
-      {/* Mobile drawer overlay */}
-      {open && (
-        <div className="sm:hidden fixed inset-0 z-40">
-          <div className="absolute inset-0 bg-black/40" onClick={onClose} />
-          <div className="absolute inset-y-0 left-0 w-80 max-w-[85vw] flex flex-col bg-card shadow-xl">
-            {sidebarContent}
+      {open && <div className="fixed inset-0 z-40 bg-[#0B2545]/40 lg:hidden" onClick={onClose} aria-hidden="true" />}
+      <aside
+        aria-label="Daftar percakapan"
+        className={cn(
+          "flex w-[300px] shrink-0 flex-col border-r bg-card",
+          "fixed inset-y-0 left-0 z-50 transition-transform duration-200 lg:static lg:z-auto lg:translate-x-0",
+          open ? "translate-x-0 shadow-2xl" : "-translate-x-full"
+        )}
+      >
+        <div className="flex flex-col gap-3.5 px-[18px] pt-5 pb-3">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-xl font-extrabold">Percakapan</h2>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                aria-label="Percakapan baru"
+                onClick={onNew}
+                className="flex size-10 items-center justify-center rounded-xl bg-primary text-white hover:bg-primary/90"
+              >
+                <Plus className="size-[18px]" />
+              </button>
+              <button
+                type="button"
+                aria-label="Tutup daftar"
+                onClick={onClose}
+                className="flex size-10 items-center justify-center rounded-xl bg-muted lg:hidden"
+              >
+                <X className="size-[18px]" />
+              </button>
+            </div>
+          </div>
+          <div role="tablist" aria-label="Filter percakapan" className="flex rounded-xl bg-muted p-1">
+            {(["active", "archived"] as const).map((t) => (
+              <button
+                key={t}
+                role="tab"
+                type="button"
+                aria-selected={tab === t}
+                onClick={() => onTabChange(t)}
+                className={cn(
+                  "h-9 flex-1 rounded-[9px] text-sm",
+                  tab === t ? "bg-card font-bold text-foreground shadow-sm" : "font-semibold text-muted-foreground"
+                )}
+              >
+                {t === "active" ? "Aktif" : "Arsip"}
+              </button>
+            ))}
+          </div>
+          <div className="flex h-[42px] items-center gap-2 rounded-xl border px-3 text-muted-foreground focus-within:border-primary">
+            <Search className="size-[18px] shrink-0" />
+            <label htmlFor="conv-search" className="sr-only">
+              Cari percakapan
+            </label>
+            <input
+              id="conv-search"
+              type="search"
+              value={query}
+              onChange={(e) => {
+                setQuery(e.target.value);
+                onSearch(e.target.value);
+              }}
+              placeholder="Cari percakapan…"
+              className="min-w-0 flex-1 bg-transparent text-sm text-foreground outline-none placeholder:text-muted-foreground"
+            />
           </div>
         </div>
-      )}
+
+        <div className="flex flex-1 flex-col gap-0.5 overflow-y-auto px-2.5 pb-4">
+          {loading && conversations.length === 0 ? (
+            [0, 1, 2, 3].map((i) => <div key={i} className="mx-2.5 my-1.5 h-12 animate-pulse rounded-xl bg-muted" />)
+          ) : conversations.length === 0 ? (
+            <p className="px-3 py-8 text-center text-sm text-muted-foreground">
+              {query ? "Tidak ada yang cocok." : tab === "archived" ? "Belum ada percakapan yang diarsipkan." : "Belum ada percakapan."}
+            </p>
+          ) : (
+            conversations.map((c) => {
+              const group = dayGroup(c.updated_at);
+              const showGroup = group !== lastGroup;
+              lastGroup = group;
+              const active = c.id === currentId;
+              return (
+                <Fragment key={c.id}>
+                  {showGroup && (
+                    <span className="px-2.5 pt-3.5 pb-1.5 text-xs font-bold tracking-[0.08em] text-muted-foreground">{group}</span>
+                  )}
+                  <div
+                    className={cn(
+                      "group flex items-center gap-1 rounded-xl pr-1",
+                      active ? "bg-secondary" : "hover:bg-surface-2"
+                    )}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => onSelect(c.id)}
+                      aria-current={active ? "true" : undefined}
+                      className="flex min-w-0 flex-1 items-center gap-2.5 p-2.5 text-left"
+                    >
+                      <span className={cn("size-2 shrink-0 rounded-full", active ? "bg-primary" : "bg-transparent")} />
+                      <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                        <strong
+                          className={cn(
+                            "truncate text-sm",
+                            active ? "font-bold text-[#13315C] dark:text-secondary-foreground" : "font-semibold"
+                          )}
+                        >
+                          {c.title || "Percakapan baru"}
+                        </strong>
+                        <span className="text-xs text-muted-foreground">
+                          {modelLabel(c.ai_model, true)} · {shortWhen(c.updated_at)}
+                        </span>
+                      </span>
+                    </button>
+                    <DropdownMenu>
+                      <DropdownMenuTrigger
+                        aria-label={`Opsi percakapan ${c.title || ""}`}
+                        className="flex size-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground"
+                      >
+                        <MoreVertical className="size-4" />
+                      </DropdownMenuTrigger>
+                      <DropdownMenuContent align="end" className="w-48">
+                        <DropdownMenuItem onClick={() => onRename(c)}>
+                          <Pencil />
+                          Ganti nama
+                        </DropdownMenuItem>
+                        {tab === "active" ? (
+                          <DropdownMenuItem onClick={() => onArchive(c, true)}>
+                            <Archive />
+                            Arsipkan
+                          </DropdownMenuItem>
+                        ) : (
+                          <DropdownMenuItem onClick={() => onArchive(c, false)}>
+                            <ArchiveRestore />
+                            Pulihkan
+                          </DropdownMenuItem>
+                        )}
+                        <DropdownMenuItem variant="destructive" onClick={() => onDelete(c)}>
+                          <Trash2 />
+                          Hapus…
+                        </DropdownMenuItem>
+                      </DropdownMenuContent>
+                    </DropdownMenu>
+                  </div>
+                </Fragment>
+              );
+            })
+          )}
+        </div>
+      </aside>
     </>
   );
 }

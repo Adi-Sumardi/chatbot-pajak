@@ -46,13 +46,25 @@ async def list_users(
     return result.scalars().all()
 
 
+def _forbid_superadmin_changes(actor: User, target_role: str | None, new_role: str | None = None) -> None:
+    """Only a superadmin may create, promote to, edit or delete a superadmin."""
+    if actor.role == "superadmin":
+        return
+    if target_role == "superadmin" or new_role == "superadmin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Hanya Super Admin yang bisa mengelola akun Super Admin.",
+        )
+
+
 @router.post("/users", response_model=UserListResponse, status_code=status.HTTP_201_CREATED)
 async def create_user(
     data: AdminUserCreate,
     db: AsyncSession = Depends(get_db),
-    _admin: User = Depends(get_admin_user),
+    admin: User = Depends(get_admin_user),
 ):
     """Create a new user (admin only)."""
+    _forbid_superadmin_changes(admin, None, data.role)
     existing = await db.execute(select(User).where(User.email == data.email))
     if existing.scalar_one_or_none():
         raise HTTPException(
@@ -86,6 +98,8 @@ async def update_user(
     if not user:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
 
+    _forbid_superadmin_changes(admin, user.role, data.role)
+
     # Prevent demoting yourself
     if user.id == admin.id and data.role and data.role != admin.role:
         raise HTTPException(
@@ -103,8 +117,9 @@ async def update_user(
         user.email = data.email
     if data.role is not None:
         user.role = data.role
-    if data.kantor_pajak is not None:
-        user.kantor_pajak = data.kantor_pajak
+    if "kantor_pajak" in data.model_fields_set:
+        # null clears it ("not sent" and "sent as null" are different things)
+        user.kantor_pajak = (data.kantor_pajak or "").strip() or None
     if data.is_active is not None:
         if user.id == admin.id:
             raise HTTPException(
@@ -137,4 +152,5 @@ async def delete_user(
     if not user:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
 
+    _forbid_superadmin_changes(admin, user.role)
     await db.delete(user)

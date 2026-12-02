@@ -186,23 +186,12 @@ async def delete_document(
 @router.get("/{document_id}/file")
 async def serve_document_file(
     document_id: uuid.UUID,
-    token: str | None = None,
     db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
-    # Support token via query param for browser window.open
-    from app.services.auth_service import decode_token, get_user_by_id
-
-    if not token:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Token required")
-
-    try:
-        payload = decode_token(token)
-    except Exception:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token")
-
-    user = await get_user_by_id(db, payload.get("sub", ""))
-    if not user:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found")
+    # Auth via the Authorization header only: a token in the URL ends up in
+    # proxy logs, browser history and Referer headers.
+    user = current_user
 
     result = await db.execute(
         select(Document).where(Document.id == document_id, Document.user_id == user.id)

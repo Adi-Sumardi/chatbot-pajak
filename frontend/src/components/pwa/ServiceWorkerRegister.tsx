@@ -18,6 +18,7 @@ export default function ServiceWorkerRegister() {
       setUpdateReady(true);
     };
 
+    let interval: ReturnType<typeof setInterval> | undefined;
     navigator.serviceWorker
       .register("/sw.js")
       .then((registration) => {
@@ -36,10 +37,10 @@ export default function ServiceWorkerRegister() {
           });
         });
 
-        const interval = setInterval(() => {
+        // Cleared in the effect cleanup below (a cleanup returned from .then() is ignored)
+        interval = setInterval(() => {
           registration.update().catch(() => {});
         }, UPDATE_CHECK_INTERVAL_MS);
-        return () => clearInterval(interval);
       })
       .catch((error) => {
         console.log("SW registration failed:", error);
@@ -52,6 +53,7 @@ export default function ServiceWorkerRegister() {
     };
     navigator.serviceWorker.addEventListener("controllerchange", onControllerChange);
     return () => {
+      if (interval) clearInterval(interval);
       navigator.serviceWorker.removeEventListener("controllerchange", onControllerChange);
     };
   }, []);

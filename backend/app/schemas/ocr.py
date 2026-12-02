@@ -24,6 +24,9 @@ class OCRJobResponse(BaseModel):
     created_at: datetime
     started_at: datetime | None
     completed_at: datetime | None
+    # Filled by the list/detail endpoints so the history can tell scans apart
+    file_name: str | None = None
+    result_count: int = 0
 
     model_config = {"from_attributes": True}
 

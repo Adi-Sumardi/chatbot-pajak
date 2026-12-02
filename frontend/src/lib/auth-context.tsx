@@ -10,11 +10,14 @@ interface User {
   full_name: string;
   role: string;
   kantor_pajak: string | null;
+  created_at?: string;
 }
 
 interface AuthContextType {
   user: User | null;
   loading: boolean;
+  /** Set when the profile couldn't be loaded for a reason other than an invalid session. */
+  connectionError: boolean;
   login: (email: string, password: string) => Promise<void>;
   register: (data: { email: string; password: string; full_name: string; kantor_pajak?: string }) => Promise<void>;
   logout: () => void;
@@ -24,6 +27,7 @@ interface AuthContextType {
 const AuthContext = createContext<AuthContextType>({
   user: null,
   loading: true,
+  connectionError: false,
   login: async () => {},
   register: async () => {},
   logout: () => {},
@@ -33,6 +37,7 @@ const AuthContext = createContext<AuthContextType>({
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [loading, setLoading] = useState(true);
+  const [connectionError, setConnectionError] = useState(false);
   const router = useRouter();
 
   const fetchUser = useCallback(async () => {
@@ -44,9 +49,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
       const res = await api.get("/auth/me");
       setUser(res.data);
-    } catch {
-      localStorage.removeItem("access_token");
-      localStorage.removeItem("refresh_token");
+      setConnectionError(false);
+    } catch (err) {
+      const status = (err as { response?: { status?: number } })?.response?.status;
+      if (status === 401 || status === 403) {
+        // Session really is invalid (or the account was deactivated)
+        localStorage.removeItem("access_token");
+        localStorage.removeItem("refresh_token");
+        setUser(null);
+      } else {
+        // Wi-Fi blip / server restarting: keep the session, let the user retry
+        setConnectionError(true);
+      }
     } finally {
       setLoading(false);
     }
@@ -61,7 +75,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     localStorage.setItem("access_token", res.data.access_token);
     localStorage.setItem("refresh_token", res.data.refresh_token);
     await fetchUser();
-    router.push("/chat");
+    router.push("/beranda");
   };
 
   const register = async (data: { email: string; password: string; full_name: string; kantor_pajak?: string }) => {
@@ -77,7 +91,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   };
 
   return (
-    <AuthContext.Provider value={{ user, loading, login, register, logout, refreshUser: fetchUser }}>
+    <AuthContext.Provider value={{ user, loading, connectionError, login, register, logout, refreshUser: fetchUser }}>
       {children}
     </AuthContext.Provider>
   );
