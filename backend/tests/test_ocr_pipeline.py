@@ -139,6 +139,49 @@ class TestParser:
         ]
         assert rows[0]["keterangan"] == "TRSF E-BANKING DARI BUDI SANTOSO"
 
+    def test_bca_real_layout(self, tmp_path):
+        """Real BCA e-statement layout: description starts left of the KETERANGAN
+        header, CR sits in the description, debits carry a DB suffix after the
+        amount, English number format, saldo printed only on some rows, the
+        header repeats on every page and the summary sits on the last page."""
+        hdr = [(33, "TANGGAL"), (164, "KETERANGAN"), (308, "CBG"), (380, "MUTASI"), (501, "SALDO")]
+        p1 = [
+            hdr,
+            [(44, "01/10"), (89, "TRSF E-BANKING CR"), (194, "0110/FTSCY/WS95031"), (399, "50,400.00"), (525, "1,825,642.76")],
+            [(194, "50400.00")],
+            [(194, "STEVEN")],
+            [(44, "01/10"), (89, "BI-FAST CR"), (194, "BIF TRANSFER DR"), (399, "45,000.00")],
+            [(194, "TRIMA DARA")],
+            [(44, "01/10"), (89, "TRSF E-BANKING CR"), (194, "0110/FTSCY/WS95031"), (399, "60,300.00"), (525, "1,930,942.76")],
+        ]
+        p2 = [
+            hdr,
+            [(44, "02/10"), (89, "TRSF E-BANKING DB"), (194, "0210/FTSCY/WS95321"), (399, "900,000.00"), (440, "DB"), (525, "1,030,942.76")],
+            [(44, "03/10"), (89, "KR OTOMATIS"), (194, "LLG-ANTAR BANK"), (399, "100,000.00"), (525, "1,130,942.76")],
+            [(44, "03/10"), (89, "BIAYA ADM"), (308, "0998"), (399, "30,000.00"), (440, "DB")],
+            [(44, "04/10"), (89, "SETORAN TUNAI"), (399, "19,057.24"), (525, "1,120,000.00")],
+            [(33, "SALDO AWAL :"), (399, "1,775,242.76")],
+            [(33, "MUTASI CR :"), (399, "274,757.24"), (480, "5")],
+            [(33, "MUTASI DB :"), (399, "930,000.00"), (480, "2")],
+        ]
+        path = tmp_path / "bca_real.pdf"
+        path.write_bytes(_pdf([p1, p2]))
+        pages = parse_pages(str(path), "bca", 2026)
+        rows = [r for p in pages for r in p.rows]
+
+        assert [(r["debit"], r["kredit"]) for r in rows] == [
+            (None, Decimal("50400.00")),
+            (None, Decimal("45000.00")),
+            (None, Decimal("60300.00")),
+            (Decimal("900000.00"), None),
+            (None, Decimal("100000.00")),
+            (Decimal("30000.00"), None),
+            (None, Decimal("19057.24")),
+        ]
+        assert rows[0]["keterangan"].startswith("TRSF E-BANKING CR")
+        assert rows[0]["tanggal"] == date(2026, 10, 1)
+        assert evaluate_pages(pages, 1) == {}
+
     def test_text_line_marker_then_balance(self):
         rows = _parse_text_lines("05/01 BIAYA ADM 15.000,00 DB 4.985.000,00", 2026)
         assert (rows[0]["debit"], rows[0]["kredit"], rows[0]["saldo"]) == (

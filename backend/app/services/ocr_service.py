@@ -626,6 +626,7 @@ _AMOUNT_COLUMNS = ("debit", "kredit", "saldo", "mutasi")
 # like "123456789" in a description are never taken for an amount.
 _AMOUNT_TOKEN = re.compile(r"^\(?-?(?:\d{1,3}(?:[.,]\d{3})+(?:[.,]\d{1,2})?|\d+[.,]\d{2})\)?$")
 _MARKER_TOKEN = re.compile(r"^(?:db|cr|dr)\.?$", re.IGNORECASE)
+_GLUED_MARKER = re.compile(r"^(.*\d)(DB|CR|DR)\.?$", re.IGNORECASE)
 _LINE_Y_TOLERANCE = 3.0
 _CONTINUATION_MAX_GAP = 25.0  # points between a transaction line and its wrapped description
 
@@ -675,40 +676,74 @@ def _find_header(lines: list[list[dict]]) -> tuple[ColumnLayout, int] | None:
     return None
 
 
-def _parse_layout_lines(lines: list[list[dict]], layout: ColumnLayout, year: int | None) -> list[dict]:
+_DESC_MARKERS = {"cr": "kredit", "kr": "kredit", "db": "debit"}  # "DR" often means "dari", so not used
+
+
+def _leading_date(line: list[dict], layout: ColumnLayout, year: int | None):
+    """Date from the first word, or the first two ("02 JAN"). Returns (date, n_words)."""
+    if not line or line[0]["x0"] >= layout.desc_left:
+        return None, 0
+    first = line[0]["text"]
+    if len(line) > 1 and re.fullmatch(r"\d{1,2}", first) and line[1]["text"][:3].lower() in BULAN_MAP:
+        two = f"{first} {line[1]['text']}"
+        if len(line) > 2 and re.fullmatch(r"\d{2,4}", line[2]["text"]):
+            parsed = _parse_date(f"{two} {line[2]['text']}", year)
+            if parsed:
+                return parsed, 3
+        parsed = _parse_date(two, year)
+        if parsed:
+            return parsed, 2
+    parsed = _parse_date(first, year)
+    return (parsed, 1) if parsed else (None, 0)
+
+
+def _parse_layout_lines(
+    lines: list[list[dict]], layout: ColumnLayout, year: int | None, carry: dict | None = None
+) -> list[dict]:
+    carry = carry if carry is not None else {}
     results: list[dict] = []
     amount_cols = {c: x for c, x in layout.centers.items() if c in _AMOUNT_COLUMNS}
     last_top: float | None = None
     last_date = None
 
+    parsed_lines = []
     for line in lines:
         raw = " ".join(w["text"] for w in line)
         if _is_header_or_noise([raw], {}):
-            last_top = None
+            parsed_lines.append(None)
             continue
-
-        # Amounts (plus a DB/CR marker word right after one)
         amounts: list[tuple[str, float, str | None]] = []
         used: set[int] = set()
         for j, w in enumerate(line):
             center = (w["x0"] + w["x1"]) / 2
-            if center > layout.amount_left and _AMOUNT_TOKEN.match(w["text"]):
-                marker = None
-                if j + 1 < len(line) and _MARKER_TOKEN.match(line[j + 1]["text"]):
+            text = w["text"]
+            glued = _GLUED_MARKER.match(text)  # "900,000.00DB" when the PDF spacing is tight
+            if glued:
+                text = glued.group(1)
+            if center > layout.amount_left and _AMOUNT_TOKEN.match(text):
+                marker = glued.group(2).lower() if glued else None
+                if marker in ("db", "dr"):
+                    carry["db_suffix"] = True
+                if not marker and j + 1 < len(line) and _MARKER_TOKEN.match(line[j + 1]["text"]):
                     marker = line[j + 1]["text"].lower().rstrip(".")
                     used.add(j + 1)
-                amounts.append((w["text"], center, marker))
+                    if marker in ("db", "dr"):
+                        carry["db_suffix"] = True  # statement marks debits after the amount (BCA)
+                amounts.append((text, center, marker))
                 used.add(j)
+        parsed_lines.append((line, raw, amounts, used))
 
-        # Date: leading word(s) left of the description column ("02/01" or "02 JAN")
-        tanggal = None
-        lead = [j for j, w in enumerate(line) if w["x1"] <= layout.desc_left + 2 and j not in used]
-        if lead:
-            tanggal = _parse_date(" ".join(line[j]["text"] for j in lead), year)
-            if tanggal:
-                used.update(lead)
+    for item in parsed_lines:
+        if item is None:
+            last_top = None
+            continue
+        line, raw, amounts, used = item
 
-        desc = " ".join(w["text"] for j, w in enumerate(line) if j not in used).strip() or None
+        free = [j for j in range(len(line)) if j not in used]
+        tanggal, n_date = _leading_date([line[j] for j in free], layout, year)
+        used.update(free[:n_date])
+        desc_words = [w["text"] for j, w in enumerate(line) if j not in used]
+        desc = " ".join(desc_words).strip() or None
 
         if not tanggal and not amounts:
             # Wrapped description of the previous transaction
@@ -730,17 +765,52 @@ def _parse_layout_lines(lines: list[list[dict]], layout: ColumnLayout, year: int
             "saldo": None,
             "raw_text": raw,
         }
+        mutasi: tuple[Decimal | None, str | None] | None = None
         for text, center, marker in amounts:
             column = min(amount_cols, key=lambda c: abs(amount_cols[c] - center))
             value = _parse_amount(text)
             if column == "mutasi":
-                column = "kredit" if marker == "cr" else "debit"
-            row[column] = value
+                mutasi = (value, marker)
+            else:
+                row[column] = value
+        if mutasi is not None and mutasi[0] is not None:
+            row[_mutasi_side(mutasi, desc_words, row["saldo"], carry)] = abs(mutasi[0])
+        if row["saldo"] is not None:
+            carry["last_saldo"] = row["saldo"]
+            carry["pending"] = 0
+        else:
+            carry["pending"] = carry.get("pending", 0) + 1
         results.append(row)
         last_date = row["tanggal"]
         last_top = line[0]["top"]
 
     return results
+
+
+def _mutasi_side(mutasi, desc_words: list[str], saldo, carry: dict) -> str:
+    """Debit or kredit for an amount in a single MUTASI column.
+
+    In order: a DB/CR marker printed after the amount; the change in balance,
+    when this is the only movement since the last printed saldo; a CR/DB word
+    in the description; finally the statement's convention (if it marks debits
+    with a DB suffix, an unmarked amount is a credit).
+    """
+    value, marker = mutasi
+    if marker:
+        return "kredit" if marker == "cr" else "debit"
+    prev = carry.get("last_saldo")
+    if saldo is not None and prev is not None and not carry.get("pending"):
+        tol = Decimal(str(settings.OCR_BALANCE_TOLERANCE))
+        amount = abs(value)
+        if abs(prev + amount - saldo) <= tol:
+            return "kredit"
+        if abs(prev - amount - saldo) <= tol:
+            return "debit"
+    for word in desc_words:
+        side = _DESC_MARKERS.get(word.lower())
+        if side:
+            return side
+    return "kredit" if carry.get("db_suffix") else "debit"
 
 
 def _parse_layout_page(page, year: int | None, carry: dict) -> list[dict]:
@@ -754,7 +824,7 @@ def _parse_layout_page(page, year: int | None, carry: dict) -> list[dict]:
     layout = carry.get("layout")
     if layout is None:
         return []
-    return _parse_layout_lines(lines, layout, year)
+    return _parse_layout_lines(lines, layout, year, carry)
 
 
 # ── Page-level pipeline (phase 2: parser first, cloud LLM only for failed pages) ──
