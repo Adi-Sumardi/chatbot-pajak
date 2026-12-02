@@ -357,63 +357,79 @@ async def structure_with_llm(
     return all_rows
 
 
-# ── Local tier (T1): Ollama, one page per call, TSV output ──────────────────────
+# ── Local tier (T1): Ollama, one page per call, compact pipe-separated output ──────────────────────
 
-LOCAL_MAX_CHARS_PER_PAGE = 9_000  # keeps prompt + output inside an 8k context
-LOCAL_MAX_OUTPUT_TOKENS = 3_072
+LOCAL_MAX_CHARS_PER_PAGE = 8_000  # ~3k tokens; prompt + output must fit LOCAL_LLM_NUM_CTX (6144)
+LOCAL_MAX_OUTPUT_TOKENS = 2_048   # ~60 rows, more than a dense statement page holds
 
 _LOCAL_SYSTEM = (
     "Kamu mengekstrak transaksi dari teks rekening koran bank Indonesia. "
-    "Jawab hanya dengan baris data TSV, tanpa penjelasan."
+    "Jawab hanya dengan baris data, tanpa penjelasan."
 )
+
+# One worked example: small local models follow a demonstration far better than a
+# format description (without it Qwen 7B wrote "<TAB>" literally and shuffled columns).
+_LOCAL_EXAMPLE_IN = """TANGGAL KETERANGAN MUTASI SALDO
+SALDO AWAL 5.000.000,00
+15/03 SETORAN TUNAI 2.000.000,00 7.000.000,00
+16/03 TRSF E-BANKING DB 0316/FTFVA 500.000,00 DB 6.500.000,00
+KE BUDI SANTOSO
+17/03 BIAYA ADM 15.000,00 DB 6.485.000,00"""
+_LOCAL_EXAMPLE_OUT = """15/03/2025 | SETORAN TUNAI | | 2000000.00 | 7000000.00
+16/03/2025 | TRSF E-BANKING DB 0316/FTFVA KE BUDI SANTOSO | 500000.00 | | 6500000.00
+17/03/2025 | BIAYA ADM | 15000.00 | | 6485000.00"""
 
 
 def _build_local_prompt(text: str, bank_name: str | None, page_no: int, year: int | None) -> str:
-    year_hint = (
-        f"Jika tanggal tanpa tahun, pakai tahun {year}.\n" if year
-        else "Jika tanggal tanpa tahun, ambil tahun dari periode laporan bila ada.\n"
+    year_rule = (
+        f"- Tahun transaksi {year}; tanggal tanpa tahun diberi tahun {year}.\n" if year
+        else "- Tanggal tanpa tahun diberi tahun dari periode laporan.\n"
     )
     return (
-        f"Teks halaman {page_no} rekening koran Bank {(bank_name or '').upper() or 'tidak diketahui'}:\n"
-        "---\n"
-        f"{text[:LOCAL_MAX_CHARS_PER_PAGE]}\n"
-        "---\n\n"
-        "Tulis SATU baris per transaksi, 5 kolom dipisah karakter TAB:\n"
-        "TANGGAL<TAB>KETERANGAN<TAB>DEBIT<TAB>KREDIT<TAB>SALDO\n\n"
+        "Ubah teks rekening koran menjadi baris data dengan format:\n"
+        "TANGGAL | KETERANGAN | DEBIT | KREDIT | SALDO\n\n"
         "Aturan:\n"
-        "- TANGGAL format DD/MM/YYYY.\n"
-        "- DEBIT = uang keluar, KREDIT = uang masuk, SALDO = saldo setelah transaksi.\n"
-        "- Angka tanpa pemisah ribuan, titik untuk desimal (contoh 1500000.00). "
-        "Kolom yang tidak ada dibiarkan kosong.\n"
-        "- Keterangan lanjutan di baris berikutnya digabung ke transaksinya.\n"
-        "- Lewati header, footer, saldo awal/akhir, dan baris total.\n"
-        f"- {year_hint}"
-        "- Jangan menulis judul kolom atau teks lain."
+        "- TANGGAL ditulis DD/MM/YYYY, sama persis dengan hari dan bulan di teks.\n"
+        "- DEBIT = uang keluar (bertanda DB, atau saldo turun). "
+        "KREDIT = uang masuk (bertanda CR, atau saldo naik). Isi salah satu saja.\n"
+        "- Angka tanpa pemisah ribuan, titik untuk desimal. Kolom kosong dibiarkan kosong.\n"
+        "- Baris keterangan lanjutan (tanpa tanggal dan angka) digabung ke transaksi di atasnya.\n"
+        "- Lewati judul kolom, SALDO AWAL, SALDO AKHIR, total, dan teks header/footer.\n"
+        f"{year_rule}\n"
+        "Contoh (tahun 2025):\n"
+        f"TEKS:\n{_LOCAL_EXAMPLE_IN}\n"
+        f"HASIL:\n{_LOCAL_EXAMPLE_OUT}\n\n"
+        f"Sekarang halaman {page_no} rekening Bank {(bank_name or '').upper() or 'tidak diketahui'}:\n"
+        f"TEKS:\n{text[:LOCAL_MAX_CHARS_PER_PAGE]}\n"
+        "HASIL:\n"
     )
 
 
-def _parse_local_tsv(raw: str, page_no: int) -> list[dict]:
-    """Parse the TSV answer. Lines that don't look like a transaction are dropped,
-    so a reply that was cut off still yields every complete line before the cut."""
+def _parse_local_rows(raw: str, page_no: int) -> list[dict]:
+    """Parse "tanggal | keterangan | debit | kredit | saldo" lines. Lines that don't
+    look like a transaction are dropped, so a reply that was cut off still yields
+    every complete line before the cut. Tabs are accepted as separators too."""
     from app.services.ocr_service import _parse_amount  # lazy: ocr_service imports this module lazily too
 
     rows: list[dict] = []
     for line in raw.replace("```", "").splitlines():
-        if "\t" not in line:
+        sep = "|" if "|" in line else "\t"
+        cells = [c.strip() for c in line.strip().strip("|").split(sep)]
+        if len(cells) < 5:
             continue
-        cells = [c.strip() for c in line.split("\t")]
-        cells += [""] * (5 - len(cells))
+        # A "|" inside the description shifts columns: date first, last three are amounts
         tanggal = _parse_date_str(cells[0])
         if not tanggal:
             continue  # header echo, chatter, or a truncated last line
-        debit, kredit, saldo = (_parse_amount(c) if c else None for c in cells[2:5])
+        keterangan = " ".join(c for c in cells[1:-3] if c) or None
+        debit, kredit, saldo = (_parse_amount(c) if c else None for c in cells[-3:])
         if debit is None and kredit is None and saldo is None:
             continue
         rows.append({
             "row_number": len(rows) + 1,
             "page_number": page_no,
             "tanggal": tanggal,
-            "keterangan": cells[1] or None,
+            "keterangan": keterangan,
             "debit": abs(debit) if debit is not None else None,
             "kredit": abs(kredit) if kredit is not None else None,
             "saldo": saldo,
@@ -437,6 +453,6 @@ async def structure_local_page(
         system=_LOCAL_SYSTEM,
         max_tokens=LOCAL_MAX_OUTPUT_TOKENS,
     )
-    rows = _parse_local_tsv(raw, page_no)
+    rows = _parse_local_rows(raw, page_no)
     logger.info(f"Local LLM: page {page_no} → {len(rows)} rows")
     return rows

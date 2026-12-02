@@ -27,7 +27,6 @@ async def generate(
     system: str | None = None,
     max_tokens: int = 1024,
     timeout: float | None = None,
-    num_ctx: int = 8192,
 ) -> str:
     """Single-turn completion, deterministic (temperature 0). Raises LocalLLMError."""
     if not is_enabled():
@@ -40,7 +39,7 @@ async def generate(
         "messages": messages,
         "stream": False,
         "keep_alive": "30m",  # avoid reloading 4.7 GB into VRAM between pages
-        "options": {"temperature": 0, "num_predict": max_tokens, "num_ctx": num_ctx},
+        "options": {"temperature": 0, "num_predict": max_tokens, "num_ctx": settings.LOCAL_LLM_NUM_CTX},
     }
     url = settings.LOCAL_LLM_URL.rstrip("/") + "/api/chat"
     try:

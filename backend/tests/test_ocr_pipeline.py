@@ -375,21 +375,22 @@ class TestLocalTier:
         assert rows[-1]["source"] == "local_llm"
 
 
-class TestLocalTSV:
+class TestLocalRows:
     def test_parses_rows_and_drops_noise(self):
         raw = (
             "Berikut hasilnya:\n"
-            "TANGGAL\tKETERANGAN\tDEBIT\tKREDIT\tSALDO\n"
-            "02/01/2026\tTRSF MASUK BUDI\t\t1000000.00\t6000000.00\n"
+            "TANGGAL | KETERANGAN | DEBIT | KREDIT | SALDO\n"
+            "02/01/2026 | TRSF MASUK | BUDI | | 1000000.00 | 6000000.00\n"  # stray "|" in description
             "03/01/2026\tBIAYA ADM\t15.000,00\t\t5985000\n"
-            "04/01/2026\tTARIK TUN"  # cut off mid-line
+            "04/01/2026 | TARIK TUN"  # cut off mid-line
         )
-        rows = llm_ocr_service._parse_local_tsv(raw, 3)
+        rows = llm_ocr_service._parse_local_rows(raw, 3)
         assert [(r["debit"], r["kredit"], r["saldo"]) for r in rows] == [
             (None, Decimal("1000000.00"), Decimal("6000000.00")),
             (Decimal("15000.00"), None, Decimal("5985000")),
         ]
         assert {r["page_number"] for r in rows} == {3}
+        assert rows[0]["keterangan"] == "TRSF MASUK BUDI"
 
 
 @pytest.mark.asyncio

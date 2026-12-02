@@ -46,6 +46,10 @@ class Settings(BaseSettings):
     LOCAL_LLM_URL: str = ""                              # e.g. http://127.0.0.1:11434
     LOCAL_LLM_MODEL: str = "qwen2.5:7b-instruct-q4_K_M"
     LOCAL_LLM_TIMEOUT_S: float = 120.0                   # per OCR page; titles use a shorter cap
+    # Context window. 6144 keeps Qwen2.5 7B Q4 fully on a 6 GB GPU (~34 tok/s on an
+    # RTX 3050); at 8192 part of it spills to CPU and speed drops below 1 tok/s.
+    # Every call uses the same value so Ollama never reloads the model between calls.
+    LOCAL_LLM_NUM_CTX: int = 6144
 
     # File Storage
     UPLOAD_DIR: str = "storage/uploads"

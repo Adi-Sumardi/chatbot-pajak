@@ -26,3 +26,7 @@ backend/storage/exports/
 # OS
 .DS_Store
 Thumbs.db
+
+# Local credentials — never commit
+docs/secret.md
+secret*.md
