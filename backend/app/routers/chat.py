@@ -6,6 +6,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.config import get_settings
 from app.database import get_db, async_session
 from app.dependencies import get_current_user
 from app.models.user import User
@@ -21,7 +22,10 @@ from app.schemas.chat import (
     MessageResponse,
     AttachDocumentRequest,
 )
+from app.services import attachment_service
 from app.services.ai_service import build_messages, stream_chat, generate_title
+
+settings = get_settings()
 
 router = APIRouter(prefix="/chat", tags=["Chat"])
 
@@ -137,15 +141,14 @@ async def send_message(
     )
     db.add(user_message)
 
-    # Build context from attached documents
+    # Attached documents: whole when short, otherwise the parts relevant to the
+    # question (local embeddings). The previous user turn helps follow-ups
+    # like "kalau yang bulan Maret?".
     attached_text = None
     if conversation.documents:
-        doc_texts = []
-        for doc in conversation.documents:
-            if doc.extracted_text:
-                doc_texts.append(f"### {doc.file_name} ({doc.doc_type or 'dokumen'}):\n{doc.extracted_text}")
-        if doc_texts:
-            attached_text = "\n\n".join(doc_texts)
+        previous = [m.content for m in conversation.messages if m.role == "user"][-1:]
+        question = "\n".join(previous + [data.content])
+        attached_text = await attachment_service.build_context(db, list(conversation.documents), question)
 
     # Build messages for AI
     history = [{"role": m.role, "content": m.content} for m in conversation.messages]
@@ -292,6 +295,8 @@ async def attach_document(
 
     link = ConversationDocument(conversation_id=conversation_id, document_id=data.document_id)
     db.add(link)
+    if document.extracted_text and len(document.extracted_text) > settings.RAG_FULL_TEXT_CHARS:
+        attachment_service.prepare_chunks_later(document.id)
     return {"message": "Document attached successfully"}
 
 

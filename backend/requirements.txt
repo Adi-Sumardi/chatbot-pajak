@@ -23,6 +23,12 @@ Pillow
 pdfplumber
 pymupdf
 
+# OCR for scanned pages (phase 4). Tesseract fallback also needs the
+# tesseract-ocr + tesseract-ocr-ind system packages.
+rapidocr
+onnxruntime
+pytesseract
+
 # Export
 openpyxl
 fpdf2

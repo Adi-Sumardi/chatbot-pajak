@@ -51,6 +51,25 @@ class Settings(BaseSettings):
     # Every call uses the same value so Ollama never reloads the model between calls.
     LOCAL_LLM_NUM_CTX: int = 6144
 
+    # OCR for scanned / photographed pages (pages without a text layer).
+    #   auto      — RapidOCR (PaddleOCR PP-OCR models on ONNX Runtime) if installed,
+    #               otherwise Tesseract if the binary is present, otherwise none
+    #   off       — scanned PDFs are rejected with a clear message
+    OCR_ENGINE: Literal["auto", "rapidocr", "tesseract", "off"] = "auto"
+    OCR_DPI: int = 300               # render resolution; below ~250 small digits get misread
+    OCR_USE_GPU: bool = False        # RapidOCR on CUDA (needs onnxruntime-gpu); shares VRAM with Ollama
+    OCR_TESSERACT_LANG: str = "ind+eng"
+
+    # Chat attachments (phase 5). Attachments up to RAG_FULL_TEXT_CHARS in total go
+    # to the chat model whole; longer ones are cut to the chunks most relevant to the
+    # question, ranked with a local embedding model (Ollama, LOCAL_LLM_URL).
+    LOCAL_EMBED_MODEL: str = "bge-m3"
+    LOCAL_EMBED_ON_CPU: bool = True     # keep the GPU for Qwen/OCR; bge-m3 is fast enough on CPU
+    RAG_FULL_TEXT_CHARS: int = 24000    # ~6k tokens
+    RAG_CONTEXT_CHARS: int = 16000      # budget for selected chunks
+    RAG_CHUNK_CHARS: int = 1200
+    ATTACHMENT_OCR_MAX_PAGES: int = 30  # scanned PDFs / photos attached to chat are OCR'd up to this
+
     # File Storage
     UPLOAD_DIR: str = "storage/uploads"
     EXPORT_DIR: str = "storage/exports"

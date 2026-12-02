@@ -11,6 +11,7 @@ import {
   MoreVertical,
   Pencil,
   ScanLine,
+  ScanText,
   Sparkles,
   Trash2,
   Upload,
@@ -273,6 +274,7 @@ function ScannerPageInner() {
   const mismatchCount = results.filter((r) => r.balance_ok === false).length;
   const correctedCount = results.filter((r) => r.is_corrected).length;
   const aiCount = results.filter((r) => r.source === "cloud_llm" || r.source === "local_llm").length;
+  const ocrCount = results.filter((r) => r.source === "ocr").length;
   const visible = results
     .map((row, index) => ({ row, index }))
     .filter(({ row }) => (filter === "check" ? row.balance_ok === false : filter === "corrected" ? row.is_corrected : true));
@@ -642,6 +644,12 @@ function ScannerPageInner() {
                           {label}
                         </button>
                       ))}
+                      {ocrCount > 0 && (
+                        <span className={cn("inline-flex items-center gap-1.5 text-xs font-semibold text-muted-foreground", aiCount === 0 && "ml-auto")} title="Halaman tanpa teks (hasil scan/foto) dibaca dengan OCR">
+                          <ScanText className="size-3.5 text-primary" />
+                          {ocrCount} baris dari halaman scan
+                        </span>
+                      )}
                       {aiCount > 0 && (
                         <span className="ml-auto inline-flex items-center gap-1.5 text-xs font-semibold text-muted-foreground" title="Halaman yang tidak lolos validasi parser dibaca ulang oleh AI">
                           <Sparkles className="size-3.5 text-[#6127B5]" />
@@ -767,7 +775,7 @@ function RowDescription({ row }: { row: OCRResult }) {
       <span className="truncate" title={row.keterangan || ""}>
         {row.keterangan || "–"}
       </span>
-      {(row.balance_ok === false || row.is_corrected || row.source === "cloud_llm" || row.source === "local_llm") && (
+      {(row.balance_ok === false || row.is_corrected || row.source === "cloud_llm" || row.source === "local_llm" || row.source === "ocr") && (
         <span className="flex flex-wrap gap-1">
           {row.balance_ok === false && (
             <span className="rounded-md bg-warn-soft px-[7px] py-0.5 text-[11px] font-bold text-warn">Saldo tidak cocok, cek angka baris ini</span>
@@ -779,6 +787,9 @@ function RowDescription({ row }: { row: OCRResult }) {
             <span className="rounded-md bg-[#F1E8FF] px-[7px] py-0.5 text-[11px] font-bold text-[#6127B5] dark:bg-[#6127B5]/20 dark:text-[#D8C2FF]">
               {row.source === "local_llm" ? "AI lokal" : "AI cloud"}
             </span>
+          )}
+          {!row.is_corrected && row.source === "ocr" && (
+            <span className="rounded-md bg-primary/10 px-[7px] py-0.5 text-[11px] font-bold text-primary">Hasil scan</span>
           )}
         </span>
       )}

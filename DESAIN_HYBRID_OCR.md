@@ -169,8 +169,8 @@ REDIS_URL=redis://127.0.0.1:6379/0
 
 | File | Perubahan |
 |---|---|
-| `services/ocr_service.py` **(✅ fase 2)** | `process_pdf()` deterministik-dulu. `parse_pages()` membaca tiap halaman dengan 3 parser (posisi kata/header yang terbawa antarhalaman, tabel pdfplumber, baris teks) dan memilih yang saldo berjalannya paling cocok. `evaluate_pages()` memvalidasi per halaman (fill rate, cakupan baris, saldo, alasan gagal). PDF tanpa teks ditolak dengan pesan jelas. Deteksi scan per halaman untuk OCR GPU menyusul di fase 4 |
-| `services/ocr_engine.py` **(baru)** | `ocr_page(image) -> list[Line(text, bbox, conf)]` dengan backend Paddle/Tesseract, plus rekonstruksi kolom berdasar posisi x |
+| `services/ocr_service.py` **(✅ fase 2)** | `process_pdf()` deterministik-dulu. `parse_pages()` membaca tiap halaman dengan 3 parser (posisi kata/header yang terbawa antarhalaman, tabel pdfplumber, baris teks) dan memilih yang saldo berjalannya paling cocok. `evaluate_pages()` memvalidasi per halaman (fill rate, cakupan baris, saldo, alasan gagal). ✅ fase 4: halaman tanpa teks (< 50 karakter) di-OCR lalu masuk parser layout + baris teks yang sama; baris bersumber `ocr`. PDF ditolak hanya bila tidak ada halaman yang terbaca |
+| `services/scan_ocr.py` **(✅ fase 4)** | Render halaman (PyMuPDF, 300 dpi) → RapidOCR (model PP-OCR PaddleOCR di ONNX Runtime) atau Tesseract `ind+eng`. Kotak baris dipecah jadi kata berposisi (proporsional per karakter), di-deskew dari kemiringan median, dikonversi ke point PDF, sehingga parser layout dipakai apa adanya |
 | `services/llm_ocr_service.py` | ✅ fase 2: `structure_pages()` menerima **daftar halaman gagal** (halaman berurutan digabung maks. 3, tiap baris membawa nomor halaman, `None` bila kedua penyedia gagal). Hasil AI hanya dipakai bila skor saldonya ≥ parser. Fase 3: tambah `structure_local()` (Ollama, TSV) sebelum cloud |
 | `services/local_llm.py` **(✅ fase 3)** | Klien Ollama (httpx, `/api/chat`, temperature 0, `keep_alive` 30 menit). Judul percakapan dicoba lokal dulu (timeout 20 dtk), lalu cloud. Tier T1 OCR: `structure_local_page()` per halaman, output TSV; bila server lokal tak terjangkau, sisa halaman langsung ke T2 tanpa mencoba lagi |
 | `services/ai_service.py` | Fallback otomatis Claude ↔ OpenAI, nama model dari config |
@@ -206,8 +206,8 @@ REDIS_URL=redis://127.0.0.1:6379/0
 | **1. Fondasi** ✅ 2026-12-01 | Job antrean + polling, validasi saldo berjalan, kolom `source`/`balance_ok`, model di `.env` | Scan tidak lagi memblokir request; kualitas terukur per baris |
 | **2. Balik urutan** ✅ 2026-12-02 | Parser deterministik dulu, eskalasi cloud hanya untuk halaman gagal (`local_first` tanpa tier lokal dulu) | Biaya & data ke cloud turun drastis tanpa butuh GPU |
 | **3. Server lokal + LLM lokal** ✅ 2026-12-02 | Deploy ke PC, Ollama + Qwen, tier T1 TSV, judul chat lokal | Mayoritas eskalasi selesai tanpa cloud |
-| **4. OCR scan** | PaddleOCR GPU + Tesseract cadangan, deteksi per halaman | PDF hasil scan/foto didukung |
-| **5. Koreksi manual & RAG** | Edit inline di UI, embedding bge-m3 untuk lampiran chat | Lingkaran koreksi tertutup; chat lebih hemat token |
+| **4. OCR scan** ✅ 2026-12-02 | PP-OCR (RapidOCR/ONNX, CPU) + Tesseract cadangan, deteksi per halaman | PDF hasil scan/foto didukung |
+| **5. Koreksi manual & RAG** ✅ 2026-12-02 | Edit baris di UI (sumber `manual`, saldo dicek ulang), embedding bge-m3 untuk lampiran chat, OCR lampiran scan/foto, fallback Claude ↔ OpenAI | Lingkaran koreksi tertutup; chat lebih hemat token |
 
 Fase 1–2 bisa dikerjakan **sebelum** pindah server, karena tidak butuh GPU.
 
@@ -245,3 +245,18 @@ Ambang `QUALITY_FILL_RATE`, toleransi saldo, `LOCAL_LLM_TIMEOUT_S`, dan ukuran c
 - 5 rekening koran asli (4 BCA 2–39 halaman, 1 BRI): setelah perbaikan parser layout, **semua halaman BCA lolos tanpa LLM** dan jumlah serta total baris sama persis dengan ringkasan MUTASI CR/DB dari BCA. Halaman BRI yang gagal saldo diperbaiki Qwen dalam 7 detik.
 - Deploy: systemd (bukan Docker) mengikuti `deploy.sh`, Cloudflare Tunnel `docscan-kkpanwar` → nginx 127.0.0.1:80 → docscan.msarconsulting.com.
 
+
+## Catatan hasil fase 4 (2026-12-02)
+
+- **Mesin OCR**: model PaddleOCR (PP-OCR) dijalankan lewat **RapidOCR + ONNX Runtime di CPU**, bukan `paddlepaddle-gpu`. Alasannya: paket Paddle ~2 GB dan terikat versi CUDA, sedangkan GPU 6 GB sudah dipakai Qwen (4,5 GB). Di CPU 8 core: **~4–5 detik per halaman** pada 300 dpi, tanpa berebut VRAM. `OCR_USE_GPU=true` tersedia bila nanti dipasang `onnxruntime-gpu`.
+- **Benchmark**: 3 rekening koran asli (BCA 4 hal., BNI 5 hal., BRI 2 hal.) diubah jadi PDF gambar 150 dpi (kualitas scan kantor yang pas-pasan), lalu dibandingkan dengan hasil parse PDF aslinya: **66/66 baris identik** (debit, kredit, saldo), hasil validasi per halaman sama persis.
+- **Parser BNI format 2026** ikut diperbaiki (berlaku juga untuk PDF asli): tanggal dan nominal tercetak di baris visual berbeda, nominal bertanda `+`/`-`, dan satu file berisi beberapa laporan bulanan dengan SALDO AWAL masing-masing. Baris SALDO AWAL kini disimpan sebagai jangkar saldo, dan validator memulai rantai baru di setiap SALDO AWAL. BNI yang sebelumnya 3 dari 5 halaman gagal (dikirim ke LLM) kini lolos semua tanpa LLM.
+- Belum ditangani: halaman yang diputar 90°/180° (perlu deteksi orientasi) dan foto miring berat (>10°).
+
+## Catatan fase 5 (2026-12-02)
+
+- **RAG lampiran** (`services/attachment_service.py`): total lampiran ≤ 24.000 karakter tetap dikirim utuh (median lampiran saat ini 919 karakter, jadi kebanyakan chat tidak berubah). Yang lebih panjang dipotong per ~1.200 karakter, di-embed **bge-m3 di CPU** (Ollama `num_gpu: 0`, supaya Qwen tidak terlempar dari GPU), disimpan di tabel `document_chunks` (JSONB, tanpa pgvector), lalu hanya potongan paling mirip dengan pertanyaan terakhir (+ pertanyaan sebelumnya) yang dikirim, maks. 16.000 karakter. Embedding dibuat di latar saat dokumen dilampirkan. Bila Ollama mati, lampiran dipotong dari awal tiap dokumen: chat tidak pernah gagal karena RAG.
+- **OCR lampiran chat**: PDF tanpa teks dan foto JPG/PNG yang diunggah di-OCR di latar (maks. 30 halaman), sehingga AI bisa membacanya.
+- **Fallback penyedia**: bila Claude/OpenAI gagal sebelum mengirim kata pertama, jawaban otomatis diambil dari penyedia lain dengan catatan di awal jawaban. Gagal di tengah jawaban tidak diulang (teks akan dobel).
+- **Koreksi manual** sudah lengkap sejak redesign: edit baris menandai `source=manual`, `is_corrected`, dan memvalidasi ulang saldo seluruh job.
+- Belum dikerjakan: mode chat "Lokal" (Qwen) di pemilih model — kualitas jawaban regulasi Qwen 7B terlalu rendah untuk dijadikan pilihan biasa.

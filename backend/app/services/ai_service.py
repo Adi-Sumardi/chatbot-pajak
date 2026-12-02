@@ -82,13 +82,33 @@ async def stream_chat(
     system_prompt: str,
     ai_model: str = "openai",
 ) -> AsyncGenerator[str, None]:
-    """Route to the correct AI provider and stream response."""
-    if ai_model == "claude":
-        async for chunk in stream_claude(messages, system_prompt):
+    """Stream from the chosen provider; fall back to the other one if it fails.
+
+    The fallback only happens before the first chunk has been sent (an outage,
+    timeout, 429, bad key). A failure mid-answer is raised, since restarting the
+    answer from another model would duplicate text the user already saw.
+    The fallback answer starts with a short note naming the provider used.
+    """
+    providers = [
+        ("claude", "Claude", stream_claude, settings.ANTHROPIC_API_KEY),
+        ("openai", "OpenAI", stream_openai, settings.OPENAI_API_KEY),
+    ]
+    if ai_model != "claude":
+        providers.reverse()
+    primary, backup = providers
+    started = False
+    try:
+        async for chunk in primary[2](messages, system_prompt):
+            started = True
             yield chunk
-    else:
-        async for chunk in stream_openai(messages, system_prompt):
-            yield chunk
+        return
+    except Exception as e:
+        if started or not backup[3]:
+            raise
+        logger.warning(f"{primary[1]} failed before answering ({type(e).__name__}: {e}); falling back to {backup[1]}")
+    yield f"_{primary[1]} sedang tidak tersedia, jawaban ini dari {backup[1]}._\n\n"
+    async for chunk in backup[2](messages, system_prompt):
+        yield chunk
 
 
 TITLE_SYSTEM = "Kamu adalah asisten yang membuat judul singkat."

@@ -13,7 +13,7 @@ import openpyxl
 from openpyxl.styles import Font, Alignment, Border, Side, PatternFill
 
 from app.config import get_settings
-from app.services.balance_check import check_running_balance
+from app.services.balance_check import OPENING_BALANCE, check_running_balance
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -624,7 +624,12 @@ _HEADER_FAMILIES = {
 _AMOUNT_COLUMNS = ("debit", "kredit", "saldo", "mutasi")
 # Money only: thousands separators or exactly two decimals, so reference numbers
 # like "123456789" in a description are never taken for an amount.
-_AMOUNT_TOKEN = re.compile(r"^\(?-?(?:\d{1,3}(?:[.,]\d{3})+(?:[.,]\d{1,2})?|\d+[.,]\d{2})\)?$")
+_AMOUNT_TOKEN = re.compile(
+    r"^\(?[-+]?(?:\d{1,3}(?:[.,]\d{3})+(?:[.,]\d{1,2})?|\d+[.,]\d{2})\)?$"
+    r"|^[-+]\d+$"  # signed whole rupiah ("-941" in BNI's NOMINAL column); the sign rules out ref numbers
+)
+_TIME_PREFIX = re.compile(r"^\d{1,2}[:.]\d{2}(?:[:.]\d{2})?\s*(?:WIB|WITA|WIT)?\s*", re.IGNORECASE)
+_SPLIT_ROW_MAX_GAP = 16.0  # points between a date-only line and the amounts line of the same row
 _MARKER_TOKEN = re.compile(r"^(?:db|cr|dr)\.?$", re.IGNORECASE)
 _GLUED_MARKER = re.compile(r"^(.*\d)(DB|CR|DR)\.?$", re.IGNORECASE)
 _LINE_Y_TOLERANCE = 3.0
@@ -709,6 +714,9 @@ def _parse_layout_lines(
     parsed_lines = []
     for line in lines:
         raw = " ".join(w["text"] for w in line)
+        if OPENING_BALANCE.search(raw):
+            parsed_lines.append(_opening_line(line, raw, layout, amount_cols, year))
+            continue
         if _is_header_or_noise([raw], {}):
             parsed_lines.append(None)
             continue
@@ -724,6 +732,8 @@ def _parse_layout_lines(
                 marker = glued.group(2).lower() if glued else None
                 if marker in ("db", "dr"):
                     carry["db_suffix"] = True
+                if not marker and text[0] in "+-":
+                    marker = "cr" if text[0] == "+" else "db"  # signed NOMINAL column (BNI)
                 if not marker and j + 1 < len(line) and _MARKER_TOKEN.match(line[j + 1]["text"]):
                     marker = line[j + 1]["text"].lower().rstrip(".")
                     used.add(j + 1)
@@ -733,11 +743,20 @@ def _parse_layout_lines(
                 used.add(j)
         parsed_lines.append((line, raw, amounts, used))
 
+    pending: dict | None = None  # date line whose amounts sit on the next visual line (BNI)
     for item in parsed_lines:
+        if isinstance(item, dict):  # SALDO AWAL: kept as an anchor row for the balance check
+            item["row_number"] = len(results) + 1
+            results.append(item)
+            carry["last_saldo"], carry["pending"] = item["saldo"], 0
+            last_top = pending = None
+            continue
         if item is None:
             last_top = None
+            pending = None
             continue
         line, raw, amounts, used = item
+        top = line[0]["top"]
 
         free = [j for j in range(len(line)) if j not in used]
         tanggal, n_date = _leading_date([line[j] for j in free], layout, year)
@@ -745,16 +764,26 @@ def _parse_layout_lines(
         desc_words = [w["text"] for j, w in enumerate(line) if j not in used]
         desc = " ".join(desc_words).strip() or None
 
+        if amounts and not tanggal and pending and top - pending["top"] <= _SPLIT_ROW_MAX_GAP:
+            tanggal = pending["tanggal"]
+            desc = " ".join(x for x in (pending["desc"], desc) if x) or None
+            raw = f"{pending['raw']} | {raw}"
+        pending = None
+
         if not tanggal and not amounts:
             # Wrapped description of the previous transaction
-            top = line[0]["top"]
+            if desc:
+                desc = _TIME_PREFIX.sub("", desc).strip() or None  # "23:59:59 WIB Bunga"
             if desc and results and last_top is not None and top - last_top <= _CONTINUATION_MAX_GAP:
                 results[-1]["keterangan"] = f"{results[-1]['keterangan'] or ''} {desc}".strip()
                 results[-1]["raw_text"] += " | " + raw
                 last_top = top
             continue
         if not amounts:
-            continue  # a date with no money on the line: period header, not a transaction
+            # A date with no money: either a period header, or a row whose amounts
+            # are printed on the next line. Decided when that line arrives.
+            pending = {"tanggal": tanggal, "desc": desc, "top": top, "raw": raw}
+            continue
 
         row = {
             "row_number": len(results) + 1,
@@ -784,7 +813,33 @@ def _parse_layout_lines(
         last_date = row["tanggal"]
         last_top = line[0]["top"]
 
+    # An opening row without its own date takes the date of the period's first transaction
+    for i, r in enumerate(results):
+        if r["tanggal"] is None and OPENING_BALANCE.search(r["keterangan"] or ""):
+            r["tanggal"] = next((x["tanggal"] for x in results[i + 1:] if x["tanggal"]), None)
     return results
+
+
+def _opening_line(line, raw, layout: ColumnLayout, amount_cols: dict, year: int | None):
+    """A SALDO AWAL line as an anchor row, or None (noise) when its amount is not in
+    the saldo column — e.g. the 'SALDO AWAL : 1,514,828.00' summary under BCA's table."""
+    if "saldo" not in amount_cols:
+        return None
+    for w in reversed(line):
+        center = (w["x0"] + w["x1"]) / 2
+        if center <= layout.amount_left or not _AMOUNT_TOKEN.match(w["text"]):
+            continue
+        if min(amount_cols, key=lambda c: abs(amount_cols[c] - center)) != "saldo":
+            return None
+        saldo = _parse_amount(w["text"])
+        if saldo is None:
+            return None
+        tanggal, _ = _leading_date(line, layout, year)
+        return {
+            "row_number": 0, "tanggal": tanggal, "keterangan": "SALDO AWAL",
+            "debit": None, "kredit": None, "saldo": saldo, "raw_text": raw,
+        }
+    return None
 
 
 def _mutasi_side(mutasi, desc_words: list[str], saldo, carry: dict) -> str:
@@ -814,8 +869,18 @@ def _mutasi_side(mutasi, desc_words: list[str], saldo, carry: dict) -> str:
 
 
 def _parse_layout_page(page, year: int | None, carry: dict) -> list[dict]:
-    """Parse one page by word positions. carry["layout"] keeps the header between pages."""
+    """Parse one pdfplumber page by word positions."""
     words = page.extract_words(x_tolerance=2, y_tolerance=2, keep_blank_chars=False)
+    return _parse_layout_words(words, year, carry)
+
+
+def _words_to_text(words: list[dict]) -> str:
+    """Reading-order text from positioned words (used for OCR'd pages)."""
+    return "\n".join(" ".join(w["text"] for w in line) for line in _group_lines(words))
+
+
+def _parse_layout_words(words: list[dict], year: int | None, carry: dict) -> list[dict]:
+    """Parse a page's positioned words. carry["layout"] keeps the header between pages."""
     lines = _group_lines(words)
     found = _find_header(lines)
     if found:
@@ -843,7 +908,8 @@ class ScannedPDFError(Exception):
     def __init__(self) -> None:
         super().__init__(
             "PDF ini berupa hasil scan/foto (tidak ada teks yang bisa dibaca). "
-            "Untuk saat ini gunakan PDF rekening koran asli dari internet banking."
+            "Gunakan PDF rekening koran asli dari internet banking, atau scan ulang "
+            "dengan resolusi lebih tinggi (minimal 300 dpi) dan posisi halaman lurus."
         )
 
 
@@ -853,6 +919,7 @@ class PageParse:
     text: str
     rows: list[dict]
     candidates: int  # lines in the text that look like a transaction (date … amount)
+    scanned: bool = False  # no text layer; text and rows come from OCR
 
 
 def _count_candidate_lines(text: str) -> int:
@@ -869,14 +936,20 @@ def _good_rows(rows: list[dict]) -> int:
     )
 
 
-def parse_pages(file_path: str, bank_name: str | None = None, year: int | None = None) -> list[PageParse]:
+def parse_pages(
+    file_path: str, bank_name: str | None = None, year: int | None = None, on_page=None
+) -> list[PageParse]:
     """Run the deterministic parsers page by page (sync; call via to_thread).
 
     Each page is parsed three ways — word-position layout, pdfplumber tables,
     raw text lines — and the version that reconciles best with the running
     balance (continuing from the previous page's last saldo) is kept.
-    Every row carries page_number.
+    Pages without a text layer are OCR'd (when an engine is available) and
+    parsed by layout and text lines. Every row carries page_number.
+    on_page(page_number, scanned) is called after each page.
     """
+    from app.services import scan_ocr
+
     tolerance = settings.OCR_BALANCE_TOLERANCE
     table_settings = BANK_TABLE_SETTINGS.get(bank_name or "", BANK_TABLE_SETTINGS["default"])
     table_carry: dict = {}
@@ -891,13 +964,28 @@ def parse_pages(file_path: str, bank_name: str | None = None, year: int | None =
             except Exception as e:
                 logger.warning(f"Text extraction failed on page {idx}: {e}")
 
+            scanned = len(text.strip()) < TEXT_PAGE_MIN_CHARS and scan_ocr.is_available()
+            if scanned:
+                words: list[dict] = []
+                try:
+                    words = scan_ocr.ocr_page_words(file_path, idx - 1)
+                except Exception as e:
+                    logger.warning(f"OCR failed on page {idx}: {e}")
+                text = _words_to_text(words)
+                parsers = (
+                    ("layout", lambda: _parse_layout_words(words, year, layout_carry)),
+                    ("text", lambda: _parse_text_lines(text, year)),
+                )
+            else:
+                parsers = (
+                    ("layout", lambda: _parse_layout_page(page, year, layout_carry)),
+                    ("table", lambda: parse_bank_statement(
+                        _extract_page_tables(page, table_settings), bank_name, year, table_carry)),
+                    ("text", lambda: _parse_text_lines(text, year)),
+                )
+
             candidates: list[list[dict]] = []
-            for name, parse in (
-                ("layout", lambda: _parse_layout_page(page, year, layout_carry)),
-                ("table", lambda: parse_bank_statement(
-                    _extract_page_tables(page, table_settings), bank_name, year, table_carry)),
-                ("text", lambda: _parse_text_lines(text, year)),
-            ):
+            for name, parse in parsers:
                 try:
                     candidates.append(parse())
                 except Exception as e:  # one parser tripping on an odd page must not sink it
@@ -907,7 +995,9 @@ def parse_pages(file_path: str, bank_name: str | None = None, year: int | None =
             for r in rows:
                 r["page_number"] = idx
             anchor = next((r["saldo"] for r in reversed(rows) if r.get("saldo") is not None), anchor)
-            pages.append(PageParse(idx, text, rows, _count_candidate_lines(text)))
+            pages.append(PageParse(idx, text, rows, _count_candidate_lines(text), scanned))
+            if on_page is not None:
+                on_page(idx, scanned)
     return pages
 
 
@@ -982,6 +1072,20 @@ async def _report(on_progress, pages_done: int) -> None:
         logger.warning(f"OCR progress callback failed: {e}")
 
 
+def _monotonic(on_progress):
+    """Wrap a progress callback so the reported count never goes down."""
+    if on_progress is None:
+        return None
+    high = {"n": 0}
+
+    async def wrapped(pages_done: int) -> None:
+        if pages_done > high["n"]:
+            high["n"] = pages_done
+            await on_progress(pages_done)
+
+    return wrapped
+
+
 def _anchor_before(final: dict[int, list[dict]], page_no: int):
     """Last printed saldo on the pages before page_no (as they stand now)."""
     for n in sorted((n for n in final if n < page_no), reverse=True):
@@ -994,7 +1098,9 @@ def _anchor_before(final: dict[int, list[dict]], page_no: int):
 def _still_fails(page: PageParse, rows: list[dict], anchor, tolerance) -> bool:
     seed = [{"saldo": anchor}] if anchor is not None else []
     verdicts = check_running_balance(seed + rows, tolerance)[len(seed):]
-    return _page_failure(PageParse(page.page_number, page.text, rows, page.candidates), verdicts) is not None
+    return _page_failure(
+        PageParse(page.page_number, page.text, rows, page.candidates, page.scanned), verdicts
+    ) is not None
 
 
 async def process_pdf(
@@ -1015,14 +1121,27 @@ async def process_pdf(
     least as well on the running balance. Under local_only nothing leaves the
     server; under cloud_first the whole document goes to the cloud LLM.
 
-    Every row carries "source" ("parser" | "local_llm" | "cloud_llm") and
-    "page_number". on_progress (async, pages_done:int) is called as pages are
-    finished. Raises ScannedPDFError for image-only PDFs.
+    Pages without a text layer are OCR'd first (phase 4); their parser rows
+    carry source "ocr".
+
+    Every row carries "source" ("parser" | "ocr" | "local_llm" | "cloud_llm")
+    and "page_number". on_progress (async, pages_done:int) is called as pages
+    are finished; it never moves backwards. Raises ScannedPDFError when no
+    page yields readable text.
     """
     from app.services import local_llm
 
     policy = settings.OCR_LLM_POLICY
-    pages = await asyncio.to_thread(parse_pages, file_path, bank_name, year)
+    on_progress = _monotonic(on_progress)
+    loop = asyncio.get_running_loop()
+
+    def on_page(page_no: int, scanned: bool) -> None:
+        # OCR is slow (seconds per page): show it on the progress bar. Reading
+        # counts as half a page; validation/escalation below report the rest.
+        if scanned:
+            asyncio.run_coroutine_threadsafe(_report(on_progress, page_no // 2), loop)
+
+    pages = await asyncio.to_thread(parse_pages, file_path, bank_name, year, on_page)
     if pages and all(len(p.text.strip()) < TEXT_PAGE_MIN_CHARS for p in pages):
         raise ScannedPDFError()
 
@@ -1034,7 +1153,9 @@ async def process_pdf(
     done = len(pages) - len(failures)
     await _report(on_progress, done)
 
-    final: dict[int, list[dict]] = {p.page_number: _tag(p.rows, "parser") for p in pages}
+    final: dict[int, list[dict]] = {
+        p.page_number: _tag(p.rows, "ocr" if p.scanned else "parser") for p in pages
+    }
     remaining = sorted(failures)
     fixed_local = replaced_cloud = 0
 
@@ -1094,7 +1215,8 @@ async def process_pdf(
     for reason in failures.values():
         reasons[reason] = reasons.get(reason, 0) + 1
     logger.warning(
-        f"OCR {policy}: {len(pages)} pages, {len(failures)} failed validation {reasons}, "
+        f"OCR {policy}: {len(pages)} pages ({sum(p.scanned for p in pages)} scanned), "
+        f"{len(failures)} failed validation {reasons}, "
         f"{fixed_local} fixed by local LLM, {len(remaining)} left for cloud/manual "
         f"({replaced_cloud} replaced by cloud), {len(rows)} rows, file={file_path}"
     )

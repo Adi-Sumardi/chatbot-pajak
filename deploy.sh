@@ -46,7 +46,8 @@ sudo apt-get update
 sudo apt-get install -y \
   software-properties-common \
   postgresql postgresql-contrib \
-  libpq-dev
+  libpq-dev \
+  tesseract-ocr tesseract-ocr-ind  # OCR fallback for scanned statements
 
 # Install Python 3.11 from deadsnakes PPA
 if ! command -v python3.11 &>/dev/null; then

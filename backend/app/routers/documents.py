@@ -17,6 +17,7 @@ from app.dependencies import get_current_user
 from app.models.document import Document
 from app.models.user import User
 from app.schemas.document import DocumentResponse, DocumentDetail
+from app.services import attachment_service
 
 settings = get_settings()
 router = APIRouter(prefix="/documents", tags=["Documents"])
@@ -129,6 +130,10 @@ async def upload_document(
                 document.extracted_text = extracted
         except Exception as e:
             logger.warning(f"PDF text extraction failed for {file.filename}: {e}")
+
+    # Scanned PDFs and photos have no text layer: OCR them in the background
+    if attachment_service.needs_ocr(file.content_type, document.extracted_text):
+        attachment_service.ocr_later(document.id)
 
     return document
 

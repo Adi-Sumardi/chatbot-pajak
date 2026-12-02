@@ -7,7 +7,7 @@ from decimal import Decimal
 
 import pytest
 
-from app.services import llm_ocr_service, ocr_service
+from app.services import llm_ocr_service, ocr_service, scan_ocr
 from app.services.ocr_service import (
     ScannedPDFError,
     _parse_text_lines,
@@ -75,7 +75,8 @@ def _statement(tmp_path, corrupt_page2_row: int | None = None, rows_per_page: in
           _line("TANGGAL", "KETERANGAN", "DEBIT", "KREDIT", "SALDO"),
           _line("01/01", "SALDO AWAL", "", "", _idr(saldo))]
     p2: list = []
-    expected: dict[int, list[dict]] = {1: [], 2: []}
+    # SALDO AWAL is kept as a saldo-only anchor row
+    expected: dict[int, list[dict]] = {1: [{"debit": None, "kredit": None, "saldo": Decimal(saldo)}], 2: []}
     for i in range(1, 2 * rows_per_page + 1):
         page = 1 if i <= rows_per_page else 2
         amount = 10_000 * (i * 7 % 40 + 1)
@@ -231,10 +232,10 @@ class TestPipeline:
         rows = await process_pdf(path, "bca", 2026, "claude", on_progress)
 
         assert sent == [[2]]
-        assert [r["source"] for r in rows] == ["parser"] * 12 + ["cloud_llm"] * 12
-        assert [r["row_number"] for r in rows] == list(range(1, 25))
-        assert rows[12 + 4]["saldo"] == expected[2][4]["saldo"]  # corrected by the LLM
-        assert progress == [1, 2, 2]
+        assert [r["source"] for r in rows] == ["parser"] * 13 + ["cloud_llm"] * 12
+        assert [r["row_number"] for r in rows] == list(range(1, 26))
+        assert rows[13 + 4]["saldo"] == expected[2][4]["saldo"]  # corrected by the LLM
+        assert progress == [1, 2]  # never repeats or goes backwards
 
     async def test_worse_llm_answer_is_rejected(self, tmp_path, monkeypatch):
         path, expected = _statement(tmp_path, corrupt_page2_row=4)
@@ -247,7 +248,7 @@ class TestPipeline:
         monkeypatch.setattr(llm_ocr_service, "structure_pages", fake_structure_pages)
         rows = await process_pdf(path, "bca", 2026)
         assert {r["source"] for r in rows} == {"parser"}
-        assert len(rows) == 24
+        assert len(rows) == 25
 
     async def test_unreachable_llm_keeps_parser_rows(self, tmp_path, monkeypatch):
         path, _ = _statement(tmp_path, corrupt_page2_row=4)
@@ -258,7 +259,7 @@ class TestPipeline:
         monkeypatch.setattr(ocr_service.settings, "OCR_LLM_POLICY", "local_first")
         monkeypatch.setattr(llm_ocr_service, "structure_pages", fake_structure_pages)
         rows = await process_pdf(path, "bca", 2026)
-        assert len(rows) == 24 and {r["source"] for r in rows} == {"parser"}
+        assert len(rows) == 25 and {r["source"] for r in rows} == {"parser"}
 
     async def test_local_only_never_calls_llm(self, tmp_path, monkeypatch):
         path, _ = _statement(tmp_path, corrupt_page2_row=4)
@@ -270,7 +271,7 @@ class TestPipeline:
         monkeypatch.setattr(llm_ocr_service, "structure_pages", must_not_run)
         monkeypatch.setattr(llm_ocr_service, "structure_with_llm", must_not_run)
         rows = await process_pdf(path, "bca", 2026)
-        assert len(rows) == 24 and {r["source"] for r in rows} == {"parser"}
+        assert len(rows) == 25 and {r["source"] for r in rows} == {"parser"}
 
     async def test_clean_statement_makes_no_llm_call(self, tmp_path, monkeypatch):
         path, _ = _statement(tmp_path)
@@ -281,9 +282,10 @@ class TestPipeline:
         monkeypatch.setattr(ocr_service.settings, "OCR_LLM_POLICY", "local_first")
         monkeypatch.setattr(llm_ocr_service, "structure_pages", must_not_run)
         rows = await process_pdf(path, "bca", 2026)
-        assert len(rows) == 24
+        assert len(rows) == 25
 
-    async def test_image_only_pdf_raises(self, tmp_path):
+    async def test_image_only_pdf_raises_without_ocr_engine(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(scan_ocr, "is_available", lambda: False)
         path = tmp_path / "scan.pdf"
         path.write_bytes(_pdf([[], []]))
         with pytest.raises(ScannedPDFError):
@@ -359,8 +361,8 @@ class TestLocalTier:
 
         rows = await process_pdf(path, "bca", 2026, "claude", on_progress)
         assert asked == [2]
-        assert [r["source"] for r in rows] == ["parser"] * 12 + ["local_llm"] * 12
-        assert progress == [1, 2, 2]
+        assert [r["source"] for r in rows] == ["parser"] * 13 + ["local_llm"] * 12
+        assert progress == [1, 2]  # never repeats or goes backwards
 
     async def test_unfixed_page_goes_to_cloud(self, tmp_path, monkeypatch, local_enabled):
         path, expected = _statement(tmp_path, corrupt_page2_row=4)
@@ -459,3 +461,147 @@ class TestLocalTitle:
         monkeypatch.setattr(ai_service.settings, "OPENAI_API_KEY", "")  # cloud fails too → truncated message
         title = await ai_service.generate_title("pertanyaan pendek", ai_model="openai")
         assert title == "pertanyaan pendek"
+
+
+# ---------------------------------------------------------------- scanned pages (phase 4)
+
+
+def _fake_ocr_from(native_path: str):
+    """An OCR engine that 'reads' a scan by returning the native PDF's words as
+    OCR line boxes would arrive: one box per cell, split back into words."""
+    import pdfplumber
+
+    with pdfplumber.open(native_path) as pdf:
+        per_page = [p.extract_words(x_tolerance=2, y_tolerance=2) for p in pdf.pages]
+
+    def ocr_page_words(path, page_index):
+        boxes, texts = [], []
+        for w in per_page[page_index]:
+            x0, x1, y0, y1 = w["x0"], w["x1"], w["top"], w["bottom"]
+            boxes.append([[x0, y0], [x1, y0], [x1, y1], [x0, y1]])
+            texts.append(w["text"])
+        return scan_ocr.lines_to_words(boxes, texts, 1.0)
+
+    return ocr_page_words
+
+
+@pytest.mark.asyncio
+class TestScannedPages:
+    async def test_scanned_statement_is_ocrd_and_validated(self, tmp_path, monkeypatch):
+        native, expected = _statement(tmp_path)
+        scan = tmp_path / "scan.pdf"
+        scan.write_bytes(_pdf([[], []]))  # same statement, no text layer
+        monkeypatch.setattr(scan_ocr, "is_available", lambda: True)
+        monkeypatch.setattr(scan_ocr, "ocr_page_words", _fake_ocr_from(native))
+        monkeypatch.setattr(ocr_service.settings, "OCR_LLM_POLICY", "local_only")
+        monkeypatch.setattr(ocr_service.settings, "LOCAL_LLM_URL", "")
+
+        progress: list[int] = []
+
+        async def on_progress(n):
+            progress.append(n)
+
+        rows = await process_pdf(str(scan), "bca", 2026, on_progress=on_progress)
+        data = rows
+        want = expected[1] + expected[2]
+        assert len(data) == len(want)
+        for got, exp in zip(data, want):
+            assert (got["debit"], got["kredit"], got["saldo"]) == (exp["debit"], exp["kredit"], exp["saldo"])
+        assert {r["source"] for r in rows} == {"ocr"}
+        assert progress == sorted(progress) and progress[-1] == 2
+
+    async def test_failed_scan_page_is_escalated_with_ocr_text(self, tmp_path, monkeypatch):
+        native, expected = _statement(tmp_path, corrupt_page2_row=4)
+        scan = tmp_path / "scan.pdf"
+        scan.write_bytes(_pdf([[], []]))
+        monkeypatch.setattr(scan_ocr, "is_available", lambda: True)
+        monkeypatch.setattr(scan_ocr, "ocr_page_words", _fake_ocr_from(native))
+        monkeypatch.setattr(ocr_service.settings, "OCR_LLM_POLICY", "local_first")
+        monkeypatch.setattr(ocr_service.settings, "LOCAL_LLM_URL", "")
+        seen: list[tuple[int, str]] = []
+
+        async def fake_structure_pages(pages, *args, **kwargs):
+            seen.extend(pages)
+            return [([n for n, _ in pages], [])]
+
+        monkeypatch.setattr(llm_ocr_service, "structure_pages", fake_structure_pages)
+        await process_pdf(str(scan), "bca", 2026)
+        assert [n for n, _ in seen] == [2]
+        assert "TARIK TUNAI ATM" in seen[0][1]  # the LLM gets the OCR text, not an empty page
+
+
+class TestLinesToWords:
+    def test_splits_line_boxes_into_positioned_words(self):
+        words = scan_ocr.lines_to_words(
+            [[[100, 50], [400, 50], [400, 70], [100, 70]]], ["BI-FAST DB 10,025,000.00"], 0.5
+        )
+        assert [w["text"] for w in words] == ["BI-FAST", "DB", "10,025,000.00"]
+        assert words[0]["x0"] == pytest.approx(50)
+        assert words[-1]["x1"] == pytest.approx(200)
+        assert words[0]["x1"] < words[1]["x0"] < words[2]["x0"]
+        assert all(w["top"] == pytest.approx(30) for w in words)
+
+    def test_deskew_puts_one_row_on_one_line(self):
+        import math
+
+        slope = math.tan(math.radians(2))  # scan rotated by 2°
+        boxes, texts = [], []
+        for row in range(6):
+            y = 100 + 40 * row
+            for x0, text in ((40, f"0{row + 1}/01"), (300, "TRANSFER MASUK"), (1500, "1,000.00")):
+                x1 = x0 + 150
+                boxes.append([[x0, y + x0 * slope], [x1, y + x1 * slope],
+                              [x1, y + 20 + x1 * slope], [x0, y + 20 + x0 * slope]])
+                texts.append(text)
+        words = scan_ocr.lines_to_words(boxes, texts, 1.0)
+        lines = ocr_service._group_lines(words)
+        assert len(lines) == 6
+        assert all(len(line) == 4 for line in lines)
+
+
+class TestSplitRowLayout:
+    def test_bni_date_and_amounts_on_separate_lines(self, tmp_path):
+        """BNI (2026): '30 Sep 2026  Lainnya' / '+4,701  107,199,320' / '23:59:59 WIB  Bunga'."""
+        lines = [
+            [(40, "Tanggal"), (70, "&"), (80, "Waktu"), (120, "Rincian"), (160, "Transaksi"),
+             (380, "Nominal"), (420, "(IDR)"), (500, "Saldo"), (530, "(IDR)")],
+            [(120, "Saldo Awal"), (500, "107,194,619")],
+        ]
+        saldo = 107_194_619
+        expected = []
+        for amount, label in ((4_701, "Bunga"), (-941, "Pajak"), (-11_000, "Biaya Admin")):
+            saldo += amount
+            sign = "+" if amount > 0 else "-"
+            lines += [
+                [(40, "30 Sep 2026"), (120, "Lainnya")],
+                [(400, f"{sign}{abs(amount):,}"), (500, f"{saldo:,}")],
+                [(40, "23:59:59 WIB"), (120, label)],
+            ]
+            expected.append((Decimal(abs(amount)) if amount < 0 else None,
+                             Decimal(amount) if amount > 0 else None, Decimal(saldo), label))
+        path = tmp_path / "bni.pdf"
+        path.write_bytes(_pdf([lines]))
+
+        rows = parse_pages(str(path), "bni", 2026)[0].rows
+        assert rows[0]["keterangan"] == "SALDO AWAL" and rows[0]["saldo"] == Decimal(107_194_619)
+        assert rows[0]["tanggal"] == date(2026, 9, 30)  # taken from the first transaction
+        data = rows[1:]
+        assert len(data) == 3
+        for got, (debit, kredit, saldo_, label) in zip(data, expected):
+            assert got["tanggal"] == date(2026, 9, 30)
+            assert (got["debit"], got["kredit"], got["saldo"]) == (debit, kredit, saldo_)
+            assert got["keterangan"] == f"Lainnya {label}"
+        assert evaluate_pages(parse_pages(str(path), "bni", 2026), 1.0) == {}
+
+
+def test_opening_row_restarts_the_balance_chain():
+    from app.services.balance_check import check_running_balance
+
+    rows = [  # October first, then September: each period opens with its own SALDO AWAL
+        {"keterangan": "SALDO AWAL", "saldo": Decimal(1000)},
+        {"keterangan": "Bunga", "kredit": Decimal(10), "saldo": Decimal(1010)},
+        {"keterangan": "SALDO AWAL", "saldo": Decimal(500)},
+        {"keterangan": "Pajak", "debit": Decimal(5), "saldo": Decimal(495)},
+        {"keterangan": "Admin", "debit": Decimal(5), "saldo": Decimal(400)},  # misread
+    ]
+    assert check_running_balance(rows, 1) == [None, True, None, True, False]

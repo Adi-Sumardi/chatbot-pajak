@@ -5,8 +5,21 @@ saldo plus kredit minus debit. Unlike a "fields are filled" check, this catches
 misread digits on the exact row where they happen.
 """
 
+import re
 from decimal import Decimal
 from typing import Any, Protocol
+
+# An opening-balance row starts a new chain: statements that bundle several
+# periods (e.g. BNI's monthly reports, newest first) restart the saldo per period.
+OPENING_BALANCE = re.compile(
+    r"\b(saldo awal|opening balance|beginning balance|saldo sebelumnya)\b", re.IGNORECASE
+)
+
+
+def is_opening_row(row: Any) -> bool:
+    return bool(OPENING_BALANCE.search(_get(row, "keterangan") or "")) and not (
+        _num(_get(row, "debit")) or _num(_get(row, "kredit"))
+    )
 
 
 class _RowLike(Protocol):
@@ -40,7 +53,8 @@ def check_running_balance(rows: list[Any], tolerance: Decimal | float = Decimal(
     Banks that print saldo only on some rows (e.g. once per day) are supported:
     movements on rows without saldo are accumulated until the next printed saldo.
     After a mismatch the printed saldo is trusted again, so one bad row does not
-    cascade into every row after it.
+    cascade into every row after it. An opening-balance row is never compared,
+    only re-anchors (see OPENING_BALANCE).
     """
     tol = _num(tolerance) or Decimal("0")
     verdicts: list[bool | None] = []
@@ -58,8 +72,8 @@ def check_running_balance(rows: list[Any], tolerance: Decimal | float = Decimal(
             verdicts.append(None)
             continue
 
-        if running is None:
-            verdicts.append(None)  # first anchor (e.g. SALDO AWAL) — nothing to compare yet
+        if running is None or is_opening_row(row):
+            verdicts.append(None)  # an anchor (SALDO AWAL) — nothing to compare it with
         else:
             verdicts.append(abs(running - saldo) <= tol)
         running = saldo  # re-anchor on the printed saldo

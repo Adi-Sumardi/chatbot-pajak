@@ -56,3 +56,24 @@ async def generate(
         tps = data["eval_count"] / (data["eval_duration"] / 1e9)
         logger.info(f"Local LLM: {data['eval_count']} tokens at {tps:.1f} tok/s")
     return content
+
+
+async def embed(texts: list[str], timeout: float = 120.0) -> list[list[float]]:
+    """Embed texts with the local embedding model. Raises LocalLLMError."""
+    if not is_enabled():
+        raise LocalLLMError("LOCAL_LLM_URL is not configured")
+    payload: dict = {"model": settings.LOCAL_EMBED_MODEL, "input": texts, "keep_alive": "10m"}
+    if settings.LOCAL_EMBED_ON_CPU:
+        payload["options"] = {"num_gpu": 0}  # don't evict Qwen from the 6 GB GPU
+    url = settings.LOCAL_LLM_URL.rstrip("/") + "/api/embed"
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            resp = await client.post(url, json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+    except httpx.HTTPError as e:
+        raise LocalLLMError(f"{type(e).__name__}: {e}") from e
+    vectors = data.get("embeddings")
+    if not isinstance(vectors, list) or len(vectors) != len(texts):
+        raise LocalLLMError(f"unexpected embed response: {str(data)[:200]}")
+    return vectors
