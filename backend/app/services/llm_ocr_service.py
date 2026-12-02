@@ -1,11 +1,11 @@
-"""LLM-based structuring for bank statement OCR — fallback when heuristic quality is low."""
+"""Cloud LLM structuring for bank statement pages the deterministic parser could not validate."""
 
 import asyncio
 import json
 import logging
 import re
 from collections.abc import Awaitable, Callable
-from datetime import date, datetime
+from datetime import date
 from decimal import Decimal, InvalidOperation
 
 import pdfplumber
@@ -26,7 +26,7 @@ MAX_OUTPUT_TOKENS = 8192  # Output budget per chunk. A chunk with many dense tra
                            # easily needs >4096 tokens of JSON; a truncated response fails to
                            # parse and silently drops every row in that chunk (not just the last).
 
-# Quality thresholds — if below either, trigger LLM
+# Whole-document quality thresholds (cloud_first policy: LLM result vs parser fallback)
 QUALITY_FILL_RATE = 0.60  # 60% of rows must have date + amount
 QUALITY_MIN_ROWS = 10     # At least 10 rows for a valid statement
 
@@ -124,10 +124,16 @@ def _salvage_truncated_json_array(raw: str) -> list[dict]:
     return objects
 
 
-def _convert_llm_rows(raw_rows: list) -> list[dict]:
-    """Convert raw LLM JSON rows to our internal dict format with proper types."""
+def _convert_llm_rows(raw_rows: list, page_numbers: list[int] | None = None) -> list[dict]:
+    """Convert raw LLM JSON rows to our internal dict format with proper types.
+
+    page_numbers are the pages that were sent in this call; a row's "halaman" is
+    trusted only if it is one of them, otherwise the row is put on the first page.
+    """
+    allowed = set(page_numbers or [])
+    default_page = page_numbers[0] if page_numbers else None
     results = []
-    for i, row in enumerate(raw_rows):
+    for row in raw_rows:
         if not isinstance(row, dict):
             continue
         tanggal = _parse_date_str(row.get("tanggal"))
@@ -139,8 +145,16 @@ def _convert_llm_rows(raw_rows: list) -> list[dict]:
         if not any([tanggal, keterangan, debit, kredit, saldo]):
             continue
 
+        page = default_page
+        try:
+            if int(row.get("halaman")) in allowed:
+                page = int(row.get("halaman"))
+        except (TypeError, ValueError):
+            pass
+
         results.append({
-            "row_number": i + 1,
+            "row_number": len(results) + 1,
+            "page_number": page,
             "tanggal": tanggal,
             "keterangan": keterangan,
             "debit": debit,
@@ -172,7 +186,8 @@ def _build_prompt(text: str, bank_name: str | None, chunk_info: str, year: int |
         '- "keterangan": string deskripsi transaksi\n'
         '- "debit": number atau null (uang keluar)\n'
         '- "kredit": number atau null (uang masuk)\n'
-        '- "saldo": number atau null (saldo akhir)\n\n'
+        '- "saldo": number atau null (saldo akhir)\n'
+        '- "halaman": nomor halaman sesuai penanda [Halaman N] tempat transaksi itu berada\n\n'
         "Aturan penting:\n"
         "- Angka sebagai number JavaScript (1500000 bukan \"1.500.000\")\n"
         "- Abaikan header, footer, nomor halaman, baris total/ringkasan\n"
@@ -210,8 +225,13 @@ async def _process_one_chunk(
     ai_model: str,
     semaphore: asyncio.Semaphore,
     year: int | None = None,
-) -> list[dict]:
-    """Send one text chunk to LLM, with automatic fallback to the other provider."""
+    page_numbers: list[int] | None = None,
+) -> list[dict] | None:
+    """Send one text chunk to LLM, with automatic fallback to the other provider.
+
+    Returns None when both providers fail, so callers can tell "the LLM found no
+    transactions" ([]) apart from "the LLM could not be reached" (None).
+    """
     async with semaphore:
         prompt = _build_prompt(chunk_text, bank_name, chunk_info, year)
         try:
@@ -221,7 +241,7 @@ async def _process_one_chunk(
                 raw = await _call_openai(prompt)
             rows = _parse_llm_json(raw)
             if rows:
-                return _convert_llm_rows(rows)
+                return _convert_llm_rows(rows, page_numbers)
             raise ValueError("Empty or unparseable response")
         except Exception as e:
             logger.warning(f"Primary LLM failed ({chunk_info}): {e}. Trying fallback provider...")
@@ -231,10 +251,86 @@ async def _process_one_chunk(
                 else:
                     raw = await _call_claude(prompt)
                 rows = _parse_llm_json(raw)
-                return _convert_llm_rows(rows) if rows else []
+                return _convert_llm_rows(rows, page_numbers) if rows else []
             except Exception as e2:
                 logger.error(f"Both LLM providers failed ({chunk_info}): {e2}")
-                return []
+                return None
+
+
+def _chunk_pages(pages: list[tuple[int, str]], chunk_size: int) -> list[list[tuple[int, str]]]:
+    """Group non-blank pages into runs of consecutive page numbers, at most chunk_size long."""
+    chunks: list[list[tuple[int, str]]] = []
+    for page_no, text in pages:
+        if not text.strip():
+            continue
+        last = chunks[-1] if chunks else None
+        if last and len(last) < chunk_size and last[-1][0] == page_no - 1:
+            last.append((page_no, text))
+        else:
+            chunks.append([(page_no, text)])
+    return chunks
+
+
+def _chunk_text(chunk: list[tuple[int, str]]) -> str:
+    combined = "\n\n--- Halaman Baru ---\n\n".join(f"[Halaman {n}]\n{text}" for n, text in chunk)
+    if len(combined) > MAX_CHARS_PER_CHUNK:
+        # Cut at the last line break before the limit so a transaction row
+        # is never split mid-line (which would confuse or lose that row).
+        cutoff = combined.rfind("\n", 0, MAX_CHARS_PER_CHUNK)
+        combined = combined[:cutoff] if cutoff > 0 else combined[:MAX_CHARS_PER_CHUNK]
+    return combined
+
+
+async def structure_pages(
+    pages: list[tuple[int, str]],
+    bank_name: str | None = None,
+    year: int | None = None,
+    ai_model: str = "claude",
+    on_progress: Callable[[int], Awaitable[None]] | None = None,
+    chunk_size: int = CHUNK_SIZE_PAGES,
+) -> list[tuple[list[int], list[dict] | None]]:
+    """Structure the given (page_number, text) pages with the cloud LLM.
+
+    Consecutive pages are sent together (up to chunk_size per call, at most
+    MAX_PARALLEL_CALLS in flight). Returns one (page_numbers, rows) entry per
+    call, in page order; rows is None if that call failed on both providers.
+    Every row carries page_number. Blank pages are skipped.
+
+    on_progress, if given, is awaited with the number of the given pages
+    finished so far (blank pages count as finished immediately).
+    """
+    chunks = _chunk_pages(pages, chunk_size)
+    pages_done = len(pages) - sum(len(c) for c in chunks)
+    if not chunks:
+        return []
+
+    logger.info(f"LLM OCR: {len(chunks)} call(s) for {len(pages)} page(s), model={ai_model}")
+    semaphore = asyncio.Semaphore(MAX_PARALLEL_CALLS)
+
+    async def _run(chunk: list[tuple[int, str]]) -> list[dict] | None:
+        nonlocal pages_done
+        nums = [n for n, _ in chunk]
+        info = f"halaman {nums[0]}" if len(nums) == 1 else f"halaman {nums[0]}–{nums[-1]}"
+        try:
+            return await _process_one_chunk(
+                _chunk_text(chunk), bank_name, info, ai_model, semaphore, year, nums
+            )
+        finally:
+            pages_done += len(chunk)
+            if on_progress is not None:
+                try:
+                    await on_progress(pages_done)
+                except Exception as e:  # progress reporting must never break extraction
+                    logger.warning(f"OCR progress callback failed: {e}")
+
+    results = await asyncio.gather(*(_run(c) for c in chunks), return_exceptions=True)
+    out: list[tuple[list[int], list[dict] | None]] = []
+    for chunk, res in zip(chunks, results):
+        if isinstance(res, BaseException):
+            logger.error(f"LLM chunk task raised: {res}")
+            res = None
+        out.append(([n for n, _ in chunk], res))
+    return out
 
 
 async def structure_with_llm(
@@ -244,80 +340,18 @@ async def structure_with_llm(
     ai_model: str = "claude",
     on_progress: Callable[[int], Awaitable[None]] | None = None,
 ) -> list[dict]:
-    """
-    Extract and structure a bank statement PDF using LLM.
+    """Structure a whole bank statement PDF with the cloud LLM (cloud_first policy).
 
-    on_progress, if given, is awaited with the number of pages finished so far
-    each time a chunk completes (chunks finish out of order; the count only grows).
-
-    Strategy for large documents (50+ pages):
-    - Extracts raw text per page
-    - Groups into chunks of CHUNK_SIZE_PAGES pages
-    - Processes chunks in parallel (max MAX_PARALLEL_CALLS concurrent)
-    - Merges and sorts all results by date
+    Rows come back in statement order (page order, then the order the LLM
+    returned them), which the running-balance check relies on.
     """
     pages_text = await asyncio.to_thread(_extract_pages_text, file_path)
-    total_pages = len(pages_text)
-    logger.info(f"LLM OCR: processing {total_pages} pages, bank={bank_name}, model={ai_model}")
-
-    # Build chunks — skip blank pages, truncate oversized text
-    chunks: list[tuple[str, str, int]] = []  # (text, label, pages covered)
-    blank_pages = 0
-    for i in range(0, total_pages, CHUNK_SIZE_PAGES):
-        page_slice = pages_text[i:i + CHUNK_SIZE_PAGES]
-        parts = [
-            f"[Halaman {i + j + 1}]\n{text}"
-            for j, text in enumerate(page_slice)
-            if text.strip()
-        ]
-        if not parts:
-            blank_pages += len(page_slice)
-            continue
-        combined = "\n\n--- Halaman Baru ---\n\n".join(parts)
-        if len(combined) > MAX_CHARS_PER_CHUNK:
-            # Cut at the last line break before the limit so a transaction row
-            # is never split mid-line (which would confuse or lose that row).
-            cutoff = combined.rfind("\n", 0, MAX_CHARS_PER_CHUNK)
-            combined = combined[:cutoff] if cutoff > 0 else combined[:MAX_CHARS_PER_CHUNK]
-        end_page = min(i + CHUNK_SIZE_PAGES, total_pages)
-        chunks.append((combined, f"halaman {i + 1}–{end_page}", len(page_slice)))
-
-    if not chunks:
-        logger.warning("LLM OCR: no text found in PDF pages")
-        return []
-
-    logger.info(f"LLM OCR: {len(chunks)} chunk(s) → {MAX_PARALLEL_CALLS} parallel max")
-
-    semaphore = asyncio.Semaphore(MAX_PARALLEL_CALLS)
-    pages_done = blank_pages
-
-    async def _run(text: str, info: str, n_pages: int) -> list[dict]:
-        nonlocal pages_done
-        try:
-            return await _process_one_chunk(text, bank_name, info, ai_model, semaphore, year)
-        finally:
-            pages_done += n_pages
-            if on_progress is not None:
-                try:
-                    await on_progress(pages_done)
-                except Exception as e:  # progress reporting must never break extraction
-                    logger.warning(f"OCR progress callback failed: {e}")
-
-    tasks = [_run(text, info, n) for text, info, n in chunks]
-    chunk_results = await asyncio.gather(*tasks, return_exceptions=True)
-
-    # Merge all rows
-    all_rows: list[dict] = []
-    for res in chunk_results:
-        if isinstance(res, list):
-            all_rows.extend(res)
-        elif isinstance(res, Exception):
-            logger.error(f"Chunk task raised exception: {res}")
-
-    # Sort by date (None → end), then re-number sequentially
-    all_rows.sort(key=lambda r: (r["tanggal"] is None, r["tanggal"] or date.min))
+    logger.info(f"LLM OCR: whole document, {len(pages_text)} pages, bank={bank_name}, model={ai_model}")
+    chunks = await structure_pages(
+        list(enumerate(pages_text, 1)), bank_name, year, ai_model, on_progress
+    )
+    all_rows = [row for _, rows in chunks for row in (rows or [])]
     for idx, row in enumerate(all_rows, 1):
         row["row_number"] = idx
-
-    logger.info(f"LLM OCR: extracted {len(all_rows)} transactions from {total_pages} pages")
+    logger.info(f"LLM OCR: extracted {len(all_rows)} transactions from {len(pages_text)} pages")
     return all_rows

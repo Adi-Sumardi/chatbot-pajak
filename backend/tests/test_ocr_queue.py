@@ -231,6 +231,20 @@ class TestWorker:
             assert job.status == "failed"
             assert job.error_message
 
+    async def test_scanned_pdf_fails_with_specific_message(self, session_factory, staff_user, tmp_path, monkeypatch):
+        job_id = await _make_job(session_factory, staff_user, tmp_path, status="processing")
+
+        async def scanned(*args, **kwargs):
+            raise ocr_service.ScannedPDFError()
+
+        monkeypatch.setattr(ocr_service, "process_pdf", scanned)
+        await ocr_worker.process_job(job_id, session_factory)
+
+        async with session_factory() as db:
+            job = await db.get(OCRJob, job_id)
+            assert job.status == "failed"
+            assert "hasil scan" in job.error_message
+
     async def test_job_deleted_mid_processing_is_ignored(self, session_factory, staff_user, tmp_path, monkeypatch):
         job_id = await _make_job(session_factory, staff_user, tmp_path, status="processing")
 

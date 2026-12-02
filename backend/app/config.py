@@ -1,5 +1,6 @@
 from pydantic_settings import BaseSettings
 from functools import lru_cache
+from typing import Literal
 
 
 class Settings(BaseSettings):
@@ -34,6 +35,11 @@ class Settings(BaseSettings):
     OCR_JOB_STALE_SECONDS: float = 180.0      # no heartbeat this long → job is requeued
     OCR_JOB_MAX_ATTEMPTS: int = 2             # a job that crashes the worker this often is failed
     OCR_BALANCE_TOLERANCE: float = 1.0        # rupiah; running-balance check tolerance
+    # Which pages may go to a cloud LLM:
+    #   local_only  — never; pages the parser can't validate are left for manual review
+    #   local_first — parser first, only pages that fail validation are escalated (default)
+    #   cloud_first — whole document to the cloud LLM, parser as fallback (pre-phase-2 behaviour)
+    OCR_LLM_POLICY: Literal["local_only", "local_first", "cloud_first"] = "local_first"
 
     # File Storage
     UPLOAD_DIR: str = "storage/uploads"

@@ -169,9 +169,9 @@ REDIS_URL=redis://127.0.0.1:6379/0
 
 | File | Perubahan |
 |---|---|
-| `services/ocr_service.py` | `process_pdf()` dibalik jadi deterministik-dulu. Tambah `detect_page_types()` (per halaman) dan `validate_running_balance(rows, opening)` |
+| `services/ocr_service.py` **(✅ fase 2)** | `process_pdf()` deterministik-dulu. `parse_pages()` membaca tiap halaman dengan 3 parser (posisi kata/header yang terbawa antarhalaman, tabel pdfplumber, baris teks) dan memilih yang saldo berjalannya paling cocok. `evaluate_pages()` memvalidasi per halaman (fill rate, cakupan baris, saldo, alasan gagal). PDF tanpa teks ditolak dengan pesan jelas. Deteksi scan per halaman untuk OCR GPU menyusul di fase 4 |
 | `services/ocr_engine.py` **(baru)** | `ocr_page(image) -> list[Line(text, bbox, conf)]` dengan backend Paddle/Tesseract, plus rekonstruksi kolom berdasar posisi x |
-| `services/llm_ocr_service.py` | Pisah menjadi `structure_local()` (Ollama, TSV, `format`/grammar) dan `structure_cloud()` (yang sudah ada). Input diubah dari dokumen penuh menjadi **daftar halaman gagal** |
+| `services/llm_ocr_service.py` | ✅ fase 2: `structure_pages()` menerima **daftar halaman gagal** (halaman berurutan digabung maks. 3, tiap baris membawa nomor halaman, `None` bila kedua penyedia gagal). Hasil AI hanya dipakai bila skor saldonya ≥ parser. Fase 3: tambah `structure_local()` (Ollama, TSV) sebelum cloud |
 | `services/local_llm.py` **(baru)** | Klien Ollama (httpx), plus `generate_title()` lokal |
 | `services/ai_service.py` | Fallback otomatis Claude ↔ OpenAI, nama model dari config |
 | `tasks/ocr_worker.py` **(✅ fase 1)** | Antrean berbasis Postgres di dalam proses uvicorn (`FOR UPDATE SKIP LOCKED`, heartbeat, requeue job macet, maks 2 percobaan). Fase 3: pindah ke worker `arq` (Redis) terpisah yang memegang kunci GPU |
@@ -204,7 +204,7 @@ REDIS_URL=redis://127.0.0.1:6379/0
 | Fase | Isi | Hasil |
 |---|---|---|
 | **1. Fondasi** ✅ 2026-12-01 | Job antrean + polling, validasi saldo berjalan, kolom `source`/`balance_ok`, model di `.env` | Scan tidak lagi memblokir request; kualitas terukur per baris |
-| **2. Balik urutan** | Parser deterministik dulu, eskalasi cloud hanya untuk halaman gagal (`local_first` tanpa tier lokal dulu) | Biaya & data ke cloud turun drastis tanpa butuh GPU |
+| **2. Balik urutan** ✅ 2026-12-02 | Parser deterministik dulu, eskalasi cloud hanya untuk halaman gagal (`local_first` tanpa tier lokal dulu) | Biaya & data ke cloud turun drastis tanpa butuh GPU |
 | **3. Server lokal + LLM lokal** | Deploy ke PC, Ollama + Qwen, tier T1 TSV, judul chat lokal | Mayoritas eskalasi selesai tanpa cloud |
 | **4. OCR scan** | PaddleOCR GPU + Tesseract cadangan, deteksi per halaman | PDF hasil scan/foto didukung |
 | **5. Koreksi manual & RAG** | Edit inline di UI, embedding bge-m3 untuk lampiran chat | Lingkaran koreksi tertutup; chat lebih hemat token |

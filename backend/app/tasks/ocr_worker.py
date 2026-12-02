@@ -102,7 +102,7 @@ async def _set_job_fields(session_factory, job_id: uuid.UUID, **values) -> None:
 
 async def process_job(job_id: uuid.UUID, session_factory: async_sessionmaker[AsyncSession]) -> None:
     """Run extraction for one claimed job and store its rows. Never raises."""
-    from app.services.ocr_service import process_pdf  # heavy import; keep module import cheap
+    from app.services.ocr_service import ScannedPDFError, process_pdf  # heavy import; keep module import cheap
 
     async with session_factory() as db:
         row = (
@@ -149,6 +149,10 @@ async def process_job(job_id: uuid.UUID, session_factory: async_sessionmaker[Asy
         except BaseException:
             pass  # stale-heartbeat recovery will requeue it anyway
         raise
+    except ScannedPDFError as e:
+        logger.warning(f"OCR job {job_id}: image-only PDF, no text layer")
+        await _safe_fail(session_factory, job_id, str(e))
+        return
     except Exception as e:
         logger.error(f"OCR job {job_id} failed: {e}", exc_info=True)
         await _safe_fail(session_factory, job_id)
@@ -196,10 +200,10 @@ async def process_job(job_id: uuid.UUID, session_factory: async_sessionmaker[Asy
         await _safe_fail(session_factory, job_id)
 
 
-async def _safe_fail(session_factory, job_id: uuid.UUID) -> None:
+async def _safe_fail(session_factory, job_id: uuid.UUID, message: str = FAILED_MESSAGE) -> None:
     try:
         await _set_job_fields(
-            session_factory, job_id, status="failed", error_message=FAILED_MESSAGE, completed_at=_now()
+            session_factory, job_id, status="failed", error_message=message, completed_at=_now()
         )
     except Exception as e:
         logger.error(f"OCR job {job_id}: could not mark failed: {e}")

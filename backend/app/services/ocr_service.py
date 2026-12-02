@@ -1,8 +1,9 @@
-"""OCR service for extracting bank statement tables from PDF files using pdfplumber."""
+"""Bank statement extraction: deterministic pdfplumber parser per page, cloud LLM for pages it can't validate."""
 
 import asyncio
 import logging
 import re
+from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -12,6 +13,7 @@ import openpyxl
 from openpyxl.styles import Font, Alignment, Border, Side, PatternFill
 
 from app.config import get_settings
+from app.services.balance_check import check_running_balance
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -258,51 +260,56 @@ def extract_tables_from_pdf(
     """Extract all tables from a PDF using pdfplumber with optimized settings."""
     all_tables = []
     table_settings = BANK_TABLE_SETTINGS.get(bank_name or "", BANK_TABLE_SETTINGS["default"])
-
     with pdfplumber.open(file_path) as pdf:
-        for page_num, page in enumerate(pdf.pages):
-            # Try with explicit lines/edges first (works better for lined tables)
-            tables = page.extract_tables(
-                table_settings={
-                    "vertical_strategy": "lines",
-                    "horizontal_strategy": "lines",
-                }
-            )
-
-            # If no tables found with lines strategy, try text-based
-            if not tables:
-                tables = page.extract_tables(table_settings=table_settings)
-
-            # If still no tables, try explicit strategy
-            if not tables:
-                tables = page.extract_tables(
-                    table_settings={
-                        "vertical_strategy": "text",
-                        "horizontal_strategy": "lines_strict",
-                        "snap_x_tolerance": 10,
-                        "text_x_tolerance": 5,
-                    }
-                )
-
-            for table in tables:
-                if table and len(table) > 1:
-                    # Clean up cells: strip whitespace, normalize
-                    cleaned_table = []
-                    for row in table:
-                        cleaned_row = []
-                        for cell in row:
-                            if cell is not None:
-                                # Replace multiple spaces/newlines with single space
-                                cell = re.sub(r"\s+", " ", str(cell)).strip()
-                                if not cell:
-                                    cell = None
-                            cleaned_row.append(cell)
-                        cleaned_table.append(cleaned_row)
-                    all_tables.append(cleaned_table)
-
-            logger.debug(f"Page {page_num + 1}: found {len(tables)} tables")
-
+        for page in pdf.pages:
+            all_tables.extend(_extract_page_tables(page, table_settings))
     return all_tables
+
+
+def _extract_page_tables(page, table_settings: dict) -> list[list[list[str | None]]]:
+    """Extract and clean the tables on one pdfplumber page."""
+    # Try with explicit lines/edges first (works better for lined tables)
+    tables = page.extract_tables(
+        table_settings={
+            "vertical_strategy": "lines",
+            "horizontal_strategy": "lines",
+        }
+    )
+
+    # If no tables found with lines strategy, try text-based
+    if not tables:
+        tables = page.extract_tables(table_settings=table_settings)
+
+    # If still no tables, try explicit strategy
+    if not tables:
+        tables = page.extract_tables(
+            table_settings={
+                "vertical_strategy": "text",
+                "horizontal_strategy": "lines_strict",
+                "snap_x_tolerance": 10,
+                "text_x_tolerance": 5,
+            }
+        )
+
+    cleaned_tables = []
+    for table in tables:
+        if table and len(table) > 1:
+            # Clean up cells: strip whitespace, normalize
+            cleaned_table = []
+            for row in table:
+                cleaned_row = []
+                for cell in row:
+                    if cell is not None:
+                        # Replace multiple spaces/newlines with single space
+                        cell = re.sub(r"\s+", " ", str(cell)).strip()
+                        if not cell:
+                            cell = None
+                    cleaned_row.append(cell)
+                cleaned_table.append(cleaned_row)
+            cleaned_tables.append(cleaned_table)
+
+    logger.debug(f"Page {page.page_number}: found {len(cleaned_tables)} tables")
+    return cleaned_tables
 
 
 def _detect_columns(header_row: list[str | None]) -> dict[str, int]:
@@ -365,6 +372,8 @@ def _is_header_or_noise(row: list[str | None], col_map: dict[str, int]) -> bool:
         r"\bsaldo akhir\b", r"\bopening balance\b", r"\bclosing balance\b",
         r"\bpage\s+\d+", r"\bhalaman\s+\d+", r"\bcontinued\b", r"\bbersambung\b",
         r"\bpindahan\b",
+        # End-of-statement summaries, e.g. BCA "MUTASI CR : 12.000.000,00  15"
+        r"\bmutasi\s+(cr|db|dr|debet|debit|kredit|credit)\b", r"\bsaldo\s+(rata|minimum|minimal)",
     ]
     for pattern in skip_patterns:
         if re.search(pattern, raw):
@@ -385,14 +394,22 @@ def parse_bank_statement(
     tables: list[list[list[str | None]]],
     bank_name: str | None = None,
     year: int | None = None,
+    carry: dict | None = None,
 ) -> list[dict]:
-    """Parse extracted tables into structured transaction rows."""
+    """Parse extracted tables into structured transaction rows.
+
+    carry, if given, remembers the last detected header across calls, so a table
+    on a later page without its own header row (common: the header is printed on
+    page 1 only) reuses that column mapping when the column count matches,
+    instead of guessing from the column count alone.
+    """
     results = []
     row_num = 0
 
     for table in tables:
         if not table or len(table) < 2:
             continue
+        ncols = max((len(r) for r in table if r), default=0)
 
         # Try to detect header from first few rows
         col_map = {}
@@ -401,11 +418,16 @@ def parse_bank_statement(
             col_map = _detect_columns(table[check_row])
             if len(col_map) >= 3:  # Need at least 3 columns detected
                 start_row = check_row + 1
+                if carry is not None:
+                    carry["col_map"], carry["ncols"] = dict(col_map), ncols
                 break
+
+        if len(col_map) < 3 and carry and carry.get("ncols") == ncols:
+            col_map = dict(carry["col_map"])
+            start_row = 0  # repeated header-like rows are dropped by _is_header_or_noise
 
         # If no header detected, try guessing from column count
         if len(col_map) < 3:
-            ncols = max((len(r) for r in table if r), default=0)
             if ncols >= 6:
                 # Possibly: No | Tanggal | Keterangan | Debit | Kredit | Saldo
                 col_map = {"tanggal": 1, "keterangan": 2, "debit": 3, "kredit": 4, "saldo": 5}
@@ -499,92 +521,395 @@ def parse_bank_statement(
     return results
 
 
+_TX_LINE = re.compile(
+    r"(\d{1,2}[/\-.]?\d{1,2}(?:[/\-.]?\d{2,4})?)"  # date
+    r"\s+"
+    r"(.+?)"  # description (non-greedy)
+    r"\s+"
+    r"([\d.,]+(?:\s*(?:DB|CR|Dr|Cr))?)"  # amount 1
+    r"(?:\s+([\d.,]+(?:\s*(?:DB|CR|Dr|Cr))?))?"  # amount 2 (optional)
+    r"(?:\s+([\d.,]+))?"  # amount 3 / saldo (optional)
+)
+_MARKER = re.compile(r"(?i)\s*(db|cr|dr)")
+
+
+def _parse_text_lines(text: str, year: int | None = None) -> list[dict]:
+    """Parse transactions from one page's raw text, one line per transaction."""
+    results = []
+    for line in text.split("\n"):
+        line = line.strip()
+        if not line:
+            continue
+
+        m = _TX_LINE.match(line)
+        if not m:
+            continue
+
+        tanggal = _parse_date(m.group(1), year)
+        if not tanggal:
+            continue
+
+        keterangan = m.group(2).strip()
+        amt1_raw, amt2_raw, amt3_raw = m.group(3), m.group(4), m.group(5)
+
+        debit = None
+        kredit = None
+        saldo = None
+
+        is_db = bool(re.search(r"(?i)db|dr", amt1_raw))
+        is_cr = bool(re.search(r"(?i)cr", amt1_raw))
+        amt1 = _parse_amount(_MARKER.sub("", amt1_raw))
+
+        if amt2_raw and not amt3_raw and (is_db or is_cr):
+            # "1.000.000 DB 5.000.000": a marked mutation followed by the balance
+            if is_db:
+                debit = amt1
+            else:
+                kredit = amt1
+            saldo = _parse_amount(_MARKER.sub("", amt2_raw))
+        elif amt2_raw:
+            # Two amounts = debit and credit (a third one is the balance)
+            debit = amt1
+            kredit = _parse_amount(_MARKER.sub("", amt2_raw))
+            if amt3_raw:
+                saldo = _parse_amount(amt3_raw)
+        else:
+            # Single amount - check DB/CR marker
+            if is_cr:
+                kredit = amt1
+            else:
+                debit = amt1  # DB marker, or no marker: default to debit
+
+        results.append({
+            "row_number": len(results) + 1,
+            "tanggal": tanggal,
+            "keterangan": keterangan,
+            "debit": debit,
+            "kredit": kredit,
+            "saldo": saldo,
+            "raw_text": line,
+        })
+
+    return results
+
+
 def _extract_text_fallback(
     file_path: str,
     bank_name: str | None = None,
     year: int | None = None,
 ) -> list[dict]:
     """Fallback: extract transactions from raw text when table extraction fails."""
-    results = []
-    row_num = 0
-
-    # Pattern for a transaction line: starts with date, followed by description and amounts
-    # DD/MM or DD/MM/YYYY ... amounts ...
-    tx_pattern = re.compile(
-        r"(\d{1,2}[/\-.]?\d{1,2}(?:[/\-.]?\d{2,4})?)"  # date
-        r"\s+"
-        r"(.+?)"  # description (non-greedy)
-        r"\s+"
-        r"([\d.,]+(?:\s*(?:DB|CR|Dr|Cr))?)"  # amount 1
-        r"(?:\s+([\d.,]+(?:\s*(?:DB|CR|Dr|Cr))?))?"  # amount 2 (optional)
-        r"(?:\s+([\d.,]+))?"  # amount 3 / saldo (optional)
-    )
-
+    results: list[dict] = []
     with pdfplumber.open(file_path) as pdf:
         for page in pdf.pages:
-            text = page.extract_text()
-            if not text:
-                continue
+            results.extend(_parse_text_lines(page.extract_text() or "", year))
+    for idx, row in enumerate(results, 1):
+        row["row_number"] = idx
+    return results
 
-            for line in text.split("\n"):
-                line = line.strip()
-                if not line:
-                    continue
 
-                m = tx_pattern.match(line)
-                if not m:
-                    continue
+# ── Layout parser: columns from header word positions (survives header-less pages) ──
 
-                tanggal = _parse_date(m.group(1), year)
-                if not tanggal:
-                    continue
+_HEADER_FAMILIES = {
+    "tanggal": ("tanggal", "tgl", "date", "posting"),
+    "keterangan": (
+        "keterangan", "uraian", "deskripsi", "description", "remark", "remarks",
+        "transaksi", "transaction", "berita", "narrative", "details",
+    ),
+    "debit": ("debet", "debit", "db", "withdrawal", "withdrawals", "penarikan", "keluar"),
+    "kredit": ("kredit", "credit", "cr", "deposit", "deposits", "setoran", "masuk"),
+    "saldo": ("saldo", "balance"),
+    "mutasi": ("mutasi", "amount", "jumlah", "nominal"),
+}
+_AMOUNT_COLUMNS = ("debit", "kredit", "saldo", "mutasi")
+# Money only: thousands separators or exactly two decimals, so reference numbers
+# like "123456789" in a description are never taken for an amount.
+_AMOUNT_TOKEN = re.compile(r"^\(?-?(?:\d{1,3}(?:[.,]\d{3})+(?:[.,]\d{1,2})?|\d+[.,]\d{2})\)?$")
+_MARKER_TOKEN = re.compile(r"^(?:db|cr|dr)\.?$", re.IGNORECASE)
+_LINE_Y_TOLERANCE = 3.0
+_CONTINUATION_MAX_GAP = 25.0  # points between a transaction line and its wrapped description
 
-                keterangan = m.group(2).strip()
-                amt1_raw = m.group(3)
-                amt2_raw = m.group(4)
-                amt3_raw = m.group(5)
 
-                # Determine debit/credit from DB/CR markers
-                debit = None
-                kredit = None
-                saldo = None
+@dataclass
+class ColumnLayout:
+    centers: dict[str, float]  # column name -> x center of its header word
+    desc_left: float           # words left of this belong to the date column
+    amount_left: float         # amount tokens must be centred right of this
 
-                if amt1_raw:
-                    is_db = bool(re.search(r"(?i)db|dr", amt1_raw))
-                    is_cr = bool(re.search(r"(?i)cr", amt1_raw))
-                    amt1 = _parse_amount(re.sub(r"(?i)\s*(db|cr|dr)", "", amt1_raw))
+    @classmethod
+    def from_header(cls, centers: dict[str, float], lefts: dict[str, float]) -> "ColumnLayout":
+        amount_cols = [centers[c] for c in _AMOUNT_COLUMNS if c in centers]
+        first_amount = min(amount_cols)
+        text_center = centers.get("keterangan", centers["tanggal"])
+        desc_left = lefts.get("keterangan", centers["tanggal"] + 20)
+        return cls(centers, desc_left - 2, (text_center + first_amount) / 2)
 
-                    if amt2_raw:
-                        amt2 = _parse_amount(re.sub(r"(?i)\s*(db|cr|dr)", "", amt2_raw))
-                        if amt3_raw:
-                            saldo = _parse_amount(amt3_raw)
-                        # Two amounts = debit and credit
-                        debit = amt1
-                        kredit = amt2
-                    else:
-                        # Single amount - check DB/CR marker
-                        if is_db:
-                            debit = amt1
-                        elif is_cr:
-                            kredit = amt1
-                        else:
-                            debit = amt1  # default to debit
 
-                    if amt3_raw and not saldo:
-                        saldo = _parse_amount(amt3_raw)
+def _group_lines(words: list[dict]) -> list[list[dict]]:
+    lines: list[list[dict]] = []
+    for w in sorted(words, key=lambda w: (w["top"], w["x0"])):
+        if lines and abs(w["top"] - lines[-1][0]["top"]) <= _LINE_Y_TOLERANCE:
+            lines[-1].append(w)
+        else:
+            lines.append([w])
+    for line in lines:
+        line.sort(key=lambda w: w["x0"])
+    return lines
 
-                row_num += 1
-                results.append({
-                    "row_number": row_num,
-                    "tanggal": tanggal,
-                    "keterangan": keterangan,
-                    "debit": debit,
-                    "kredit": kredit,
-                    "saldo": saldo,
-                    "raw_text": line,
-                })
+
+def _find_header(lines: list[list[dict]]) -> tuple[ColumnLayout, int] | None:
+    """Locate the column header line; returns the layout and the header's line index."""
+    for i, line in enumerate(lines):
+        centers: dict[str, float] = {}
+        lefts: dict[str, float] = {}
+        for w in line:
+            token = re.sub(r"[^a-z]", "", w["text"].lower())
+            for family, keywords in _HEADER_FAMILIES.items():
+                if token in keywords and family not in centers:
+                    centers[family] = (w["x0"] + w["x1"]) / 2
+                    lefts[family] = w["x0"]
+                    break
+        has_amount = any(c in centers for c in ("debit", "kredit", "mutasi"))
+        if "tanggal" in centers and "saldo" in centers and has_amount and len(centers) >= 3:
+            return ColumnLayout.from_header(centers, lefts), i
+    return None
+
+
+def _parse_layout_lines(lines: list[list[dict]], layout: ColumnLayout, year: int | None) -> list[dict]:
+    results: list[dict] = []
+    amount_cols = {c: x for c, x in layout.centers.items() if c in _AMOUNT_COLUMNS}
+    last_top: float | None = None
+    last_date = None
+
+    for line in lines:
+        raw = " ".join(w["text"] for w in line)
+        if _is_header_or_noise([raw], {}):
+            last_top = None
+            continue
+
+        # Amounts (plus a DB/CR marker word right after one)
+        amounts: list[tuple[str, float, str | None]] = []
+        used: set[int] = set()
+        for j, w in enumerate(line):
+            center = (w["x0"] + w["x1"]) / 2
+            if center > layout.amount_left and _AMOUNT_TOKEN.match(w["text"]):
+                marker = None
+                if j + 1 < len(line) and _MARKER_TOKEN.match(line[j + 1]["text"]):
+                    marker = line[j + 1]["text"].lower().rstrip(".")
+                    used.add(j + 1)
+                amounts.append((w["text"], center, marker))
+                used.add(j)
+
+        # Date: leading word(s) left of the description column ("02/01" or "02 JAN")
+        tanggal = None
+        lead = [j for j, w in enumerate(line) if w["x1"] <= layout.desc_left + 2 and j not in used]
+        if lead:
+            tanggal = _parse_date(" ".join(line[j]["text"] for j in lead), year)
+            if tanggal:
+                used.update(lead)
+
+        desc = " ".join(w["text"] for j, w in enumerate(line) if j not in used).strip() or None
+
+        if not tanggal and not amounts:
+            # Wrapped description of the previous transaction
+            top = line[0]["top"]
+            if desc and results and last_top is not None and top - last_top <= _CONTINUATION_MAX_GAP:
+                results[-1]["keterangan"] = f"{results[-1]['keterangan'] or ''} {desc}".strip()
+                results[-1]["raw_text"] += " | " + raw
+                last_top = top
+            continue
+        if not amounts:
+            continue  # a date with no money on the line: period header, not a transaction
+
+        row = {
+            "row_number": len(results) + 1,
+            "tanggal": tanggal or last_date,
+            "keterangan": desc,
+            "debit": None,
+            "kredit": None,
+            "saldo": None,
+            "raw_text": raw,
+        }
+        for text, center, marker in amounts:
+            column = min(amount_cols, key=lambda c: abs(amount_cols[c] - center))
+            value = _parse_amount(text)
+            if column == "mutasi":
+                column = "kredit" if marker == "cr" else "debit"
+            row[column] = value
+        results.append(row)
+        last_date = row["tanggal"]
+        last_top = line[0]["top"]
 
     return results
+
+
+def _parse_layout_page(page, year: int | None, carry: dict) -> list[dict]:
+    """Parse one page by word positions. carry["layout"] keeps the header between pages."""
+    words = page.extract_words(x_tolerance=2, y_tolerance=2, keep_blank_chars=False)
+    lines = _group_lines(words)
+    found = _find_header(lines)
+    if found:
+        carry["layout"], header_idx = found
+        lines = lines[header_idx + 1:]
+    layout = carry.get("layout")
+    if layout is None:
+        return []
+    return _parse_layout_lines(lines, layout, year)
+
+
+# ── Page-level pipeline (phase 2: parser first, cloud LLM only for failed pages) ──
+
+TEXT_PAGE_MIN_CHARS = 50     # fewer extractable characters than this → image-only (scanned) page
+PAGE_MIN_FILL_RATE = 0.7     # share of a page's rows that need a date and an amount
+PAGE_MIN_ROW_COVERAGE = 0.6  # parsed rows vs transaction-looking lines in the page text
+
+_CANDIDATE_DATE = re.compile(r"^\s*(\d{1,2}[/\-.]\d{1,2}|\d{1,2}\s+[A-Za-z]{3,9}\b)")
+_CANDIDATE_AMOUNT = re.compile(r"(?<![\d.,])\d{1,3}(?:[.,]\d{3})+(?:[.,]\d{2})?(?!\d)")
+
+
+class ScannedPDFError(Exception):
+    """The PDF has no extractable text (scan/photo). Message is shown to the user."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "PDF ini berupa hasil scan/foto (tidak ada teks yang bisa dibaca). "
+            "Untuk saat ini gunakan PDF rekening koran asli dari internet banking."
+        )
+
+
+@dataclass
+class PageParse:
+    page_number: int
+    text: str
+    rows: list[dict]
+    candidates: int  # lines in the text that look like a transaction (date … amount)
+
+
+def _count_candidate_lines(text: str) -> int:
+    return sum(
+        1 for line in text.splitlines()
+        if _CANDIDATE_DATE.match(line) and _CANDIDATE_AMOUNT.search(line)
+    )
+
+
+def _good_rows(rows: list[dict]) -> int:
+    return sum(
+        1 for r in rows
+        if r.get("tanggal") and (r.get("debit") or r.get("kredit") or r.get("saldo"))
+    )
+
+
+def parse_pages(file_path: str, bank_name: str | None = None, year: int | None = None) -> list[PageParse]:
+    """Run the deterministic parsers page by page (sync; call via to_thread).
+
+    Each page is parsed three ways — word-position layout, pdfplumber tables,
+    raw text lines — and the version that reconciles best with the running
+    balance (continuing from the previous page's last saldo) is kept.
+    Every row carries page_number.
+    """
+    tolerance = settings.OCR_BALANCE_TOLERANCE
+    table_settings = BANK_TABLE_SETTINGS.get(bank_name or "", BANK_TABLE_SETTINGS["default"])
+    table_carry: dict = {}
+    layout_carry: dict = {}
+    anchor = None
+    pages: list[PageParse] = []
+    with pdfplumber.open(file_path) as pdf:
+        for idx, page in enumerate(pdf.pages, 1):
+            text = ""
+            try:
+                text = page.extract_text() or ""
+            except Exception as e:
+                logger.warning(f"Text extraction failed on page {idx}: {e}")
+
+            candidates: list[list[dict]] = []
+            for name, parse in (
+                ("layout", lambda: _parse_layout_page(page, year, layout_carry)),
+                ("table", lambda: parse_bank_statement(
+                    _extract_page_tables(page, table_settings), bank_name, year, table_carry)),
+                ("text", lambda: _parse_text_lines(text, year)),
+            ):
+                try:
+                    candidates.append(parse())
+                except Exception as e:  # one parser tripping on an odd page must not sink it
+                    logger.warning(f"{name} parser failed on page {idx}: {e}")
+            rows = min(candidates, key=lambda c: _balance_score(c, anchor, tolerance), default=[])
+
+            for r in rows:
+                r["page_number"] = idx
+            anchor = next((r["saldo"] for r in reversed(rows) if r.get("saldo") is not None), anchor)
+            pages.append(PageParse(idx, text, rows, _count_candidate_lines(text)))
+    return pages
+
+
+def _page_failure(page: PageParse, verdicts: list[bool | None]) -> str | None:
+    """Why this page's parser output can't be trusted, or None if it passes."""
+    rows = page.rows
+    if not rows:
+        # Cover pages, summaries and disclaimers legitimately have no transactions
+        return "no_rows" if page.candidates >= 2 else None
+    if _good_rows(rows) / len(rows) < PAGE_MIN_FILL_RATE:
+        return "low_fill"
+    if page.candidates >= 3 and len(rows) < page.candidates * PAGE_MIN_ROW_COVERAGE:
+        return "missing_rows"
+    if any(v is False for v in verdicts):
+        return "balance"
+    if len(rows) >= 3 and all(v is None for v in verdicts):
+        return "unverified"  # no saldo to check against — column mapping may be wrong
+    return None
+
+
+def evaluate_pages(pages: list[PageParse], tolerance) -> dict[int, str]:
+    """Validate parser output per page. Returns {page_number: reason} for failed pages.
+
+    The running balance is checked across the whole document so it carries over
+    page breaks. When the first checkable row of a page already mismatches, the
+    error may sit at the end of the previous page (e.g. a dropped last row), so
+    that page is flagged as well.
+    """
+    all_rows = [r for p in pages for r in p.rows]
+    verdicts = check_running_balance(all_rows, tolerance)
+    failures: dict[int, str] = {}
+    pos = 0
+    prev_with_rows: int | None = None
+    for page in pages:
+        v = verdicts[pos:pos + len(page.rows)]
+        pos += len(page.rows)
+        reason = _page_failure(page, v)
+        if reason:
+            failures[page.page_number] = reason
+        first_checked = next((x for x in v if x is not None), None)
+        if first_checked is False and prev_with_rows is not None:
+            failures.setdefault(prev_with_rows, "balance_next_page")
+        if page.rows:
+            prev_with_rows = page.page_number
+    return failures
+
+
+def _balance_score(rows: list[dict], anchor_saldo, tolerance) -> tuple[int, int]:
+    """Lower is better. A mismatched row costs twice what a verified row earns,
+    so an empty result never beats one with many verified rows and a single slip,
+    yet a version with fewer misreads wins between two similar-sized results.
+    Tie-break: more rows with a date and an amount."""
+    seed = [{"saldo": anchor_saldo}] if anchor_saldo is not None else []
+    v = check_running_balance(seed + rows, tolerance)[len(seed):]
+    mismatches = sum(1 for x in v if x is False)
+    matches = sum(1 for x in v if x is True)
+    return (2 * mismatches - matches, -_good_rows(rows))
+
+
+def _tag(rows: list[dict], source: str) -> list[dict]:
+    for r in rows:
+        r["source"] = source
+    return rows
+
+
+async def _report(on_progress, pages_done: int) -> None:
+    if on_progress is None:
+        return
+    try:
+        await on_progress(pages_done)
+    except Exception as e:  # progress reporting must never break extraction
+        logger.warning(f"OCR progress callback failed: {e}")
 
 
 async def process_pdf(
@@ -594,28 +919,75 @@ async def process_pdf(
     ai_model: str = "claude",
     on_progress=None,
 ) -> list[dict]:
-    """Extract and parse bank statement from PDF.
+    """Extract and parse a bank statement PDF into rows in statement order.
 
-    Pipeline (LLM-first for accuracy):
-    1. LLM structuring (Claude Haiku primary, GPT-4.1-mini fallback)
-       — handles any PDF format, corrects misaligned columns and wrong numbers
-    2. Heuristic fallback (pdfplumber + regex) only if LLM fails or returns 0 rows
+    settings.OCR_LLM_POLICY decides what may leave the server:
+    - local_first (default): every page goes through the deterministic parser
+      and is validated (fill rate, row coverage, running balance). Only pages
+      that fail are sent to the cloud LLM, and the LLM version of a page is
+      kept only if it scores at least as well as the parser's.
+    - local_only: same, but failed pages are never sent anywhere; their rows
+      are kept as parsed and the balance flags point the user at them.
+    - cloud_first: the whole document goes to the cloud LLM, parser as fallback.
 
-    Every returned row carries "source": "cloud_llm" or "parser".
-    on_progress (async, pages_done:int) is forwarded to the LLM stage.
+    Every row carries "source" ("parser" | "cloud_llm") and "page_number".
+    on_progress (async, pages_done:int) is called as pages are finished.
+    Raises ScannedPDFError for image-only PDFs.
     """
-    rows = await _process_pdf(file_path, bank_name, year, ai_model, on_progress)
+    policy = settings.OCR_LLM_POLICY
+    pages = await asyncio.to_thread(parse_pages, file_path, bank_name, year)
+    if pages and all(len(p.text.strip()) < TEXT_PAGE_MIN_CHARS for p in pages):
+        raise ScannedPDFError()
+
+    if policy == "cloud_first":
+        return await _process_cloud_first(file_path, pages, bank_name, year, ai_model, on_progress)
+
+    tolerance = settings.OCR_BALANCE_TOLERANCE
+    failures = evaluate_pages(pages, tolerance)
+    pages_ok = len(pages) - len(failures)
+    await _report(on_progress, pages_ok)
+
+    final: dict[int, list[dict]] = {p.page_number: _tag(p.rows, "parser") for p in pages}
+    replaced = 0
+    if failures and policy == "local_first":
+        from app.services.llm_ocr_service import structure_pages
+
+        to_send = [(n, pages[n - 1].text) for n in sorted(failures)]
+
+        async def _escalation_progress(done: int) -> None:
+            await _report(on_progress, pages_ok + done)
+
+        chunks = await structure_pages(to_send, bank_name, year, ai_model, _escalation_progress)
+        for page_numbers, llm_rows in chunks:  # page order, so anchors below are final
+            if not llm_rows:
+                continue  # LLM unreachable or found nothing: keep the parser rows
+            first = page_numbers[0]
+            before = [r for n in sorted(final) if n < first for r in final[n]]
+            anchor = next((r["saldo"] for r in reversed(before) if r.get("saldo") is not None), None)
+            parser_rows = [r for n in page_numbers for r in final[n]]
+            if _balance_score(llm_rows, anchor, tolerance) <= _balance_score(parser_rows, anchor, tolerance):
+                for n in page_numbers:
+                    final[n] = []
+                final[first] = _tag(llm_rows, "cloud_llm")
+                replaced += len(page_numbers)
+    await _report(on_progress, len(pages))
+
+    rows = [r for n in sorted(final) for r in final[n]]
+    for idx, r in enumerate(rows, 1):
+        r["row_number"] = idx
+    reasons: dict[str, int] = {}
+    for reason in failures.values():
+        reasons[reason] = reasons.get(reason, 0) + 1
+    logger.warning(
+        f"OCR {policy}: {len(pages)} pages, {len(failures)} failed validation {reasons}, "
+        f"{replaced} replaced by cloud LLM, {len(rows)} rows, file={file_path}"
+    )
     return rows
 
 
-def _tag(rows: list[dict], source: str) -> list[dict]:
-    for r in rows:
-        r["source"] = source
-    return rows
-
-
-async def _process_pdf(
+async def _process_cloud_first(
     file_path: str,
+    pages: list[PageParse],
     bank_name: str | None,
     year: int | None,
     ai_model: str,
@@ -628,8 +1000,7 @@ async def _process_pdf(
         QUALITY_MIN_ROWS,
     )
 
-    # LLM first — most accurate for bank statements
-    logger.warning(f"Starting LLM OCR: bank={bank_name}, model={ai_model}, file={file_path}")
+    logger.warning(f"Starting LLM OCR (cloud_first): bank={bank_name}, model={ai_model}, file={file_path}")
     llm_results: list[dict] = []
     try:
         llm_results = await structure_with_llm(file_path, bank_name, year, ai_model, on_progress)
@@ -637,36 +1008,24 @@ async def _process_pdf(
         logger.warning(f"LLM OCR failed ({e}), falling back to heuristic...")
 
     fill_rate, total_rows = check_extraction_quality(llm_results)
-    llm_ok = total_rows >= QUALITY_MIN_ROWS and fill_rate >= QUALITY_FILL_RATE
-    if llm_ok:
+    if total_rows >= QUALITY_MIN_ROWS and fill_rate >= QUALITY_FILL_RATE:
         logger.warning(f"LLM OCR success: {total_rows} rows, fill_rate={fill_rate:.0%}")
         return _tag(llm_results, "cloud_llm")
 
-    logger.warning(
-        f"LLM OCR quality low (rows={total_rows}, fill_rate={fill_rate:.0%}), "
-        "cross-checking with heuristic extraction..."
-    )
-
-    # Heuristic fallback / cross-check
-    def _do_heuristic():
-        tables = extract_tables_from_pdf(file_path, bank_name)
-        results = parse_bank_statement(tables, bank_name, year)
-        if len(results) < 3:
-            text_results = _extract_text_fallback(file_path, bank_name, year)
-            if len(text_results) > len(results):
-                return text_results
-        return results
-
-    heuristic_results = await asyncio.to_thread(_do_heuristic)
+    heuristic_results = [r for p in pages for r in p.rows]
+    for idx, r in enumerate(heuristic_results, 1):
+        r["row_number"] = idx
     heur_fill_rate, heur_total = check_extraction_quality(heuristic_results)
-    logger.warning(f"Heuristic extraction: {heur_total} rows, fill_rate={heur_fill_rate:.0%}")
+    logger.warning(
+        f"LLM OCR quality low (rows={total_rows}, fill_rate={fill_rate:.0%}); "
+        f"heuristic: {heur_total} rows, fill_rate={heur_fill_rate:.0%}"
+    )
 
     if not llm_results:
         return _tag(heuristic_results, "parser")
     if not heuristic_results:
         return _tag(llm_results, "cloud_llm")
-
-    # Both non-empty and neither passed the quality bar outright — pick whichever is better.
+    # Neither passed the quality bar outright — pick whichever is better.
     if heur_fill_rate > fill_rate or (heur_fill_rate == fill_rate and heur_total > total_rows):
         return _tag(heuristic_results, "parser")
     return _tag(llm_results, "cloud_llm")

@@ -50,6 +50,13 @@ interface OCRResult {
   balance_ok: boolean | null;
 }
 
+// Parser rows are the norm, so they get no badge; only rows read another way are marked
+const SOURCE_BADGE: Record<string, { label: string; className: string }> = {
+  cloud_llm: { label: "AI cloud", className: "bg-violet-100 text-violet-800" },
+  local_llm: { label: "AI lokal", className: "bg-indigo-100 text-indigo-800" },
+  manual: { label: "Dikoreksi", className: "bg-blue-100 text-blue-800" },
+};
+
 const POLL_INTERVAL_MS = 2000;
 const isActive = (status: string) => status === "queued" || status === "processing";
 
@@ -86,6 +93,7 @@ export default function ScannerPage() {
   const [loadingResults, setLoadingResults] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<OCRJob | null>(null);
   const [scanError, setScanError] = useState<string | null>(null);
+  const [onlyMismatch, setOnlyMismatch] = useState(false);
 
   // Id of the job whose results the right panel should show. Responses for any
   // other job (user clicked away while loading) are ignored.
@@ -185,6 +193,7 @@ export default function ScannerPage() {
     selectedStatusRef.current = job.status;
     setSelectedJob(job);
     setResults([]);
+    setOnlyMismatch(false);
     if (job.status === "completed") {
       loadResults(job.id);
     } else {
@@ -245,6 +254,11 @@ export default function ScannerPage() {
   const totalDebit = results.reduce((sum, r) => sum + (toNum(r.debit) || 0), 0);
   const totalKredit = results.reduce((sum, r) => sum + (toNum(r.kredit) || 0), 0);
   const mismatchCount = results.filter((r) => r.balance_ok === false).length;
+  const aiRowCount = results.filter((r) => r.source === "cloud_llm" || r.source === "local_llm").length;
+  // Keep each row's position in the full statement so "No" stays meaningful when filtered
+  const visibleRows = results
+    .map((row, index) => ({ row, index }))
+    .filter(({ row }) => !onlyMismatch || row.balance_ok === false);
 
   const progressPct = (job: OCRJob) =>
     job.total_pages ? Math.min(100, Math.round((job.processed_pages / job.total_pages) * 100)) : 0;
@@ -441,19 +455,36 @@ export default function ScannerPage() {
                       : selectedJob.status === "processing"
                         ? `Memproses halaman ${selectedJob.processed_pages} dari ${selectedJob.total_pages ?? "?"}`
                         : STATUS_CONFIG[selectedJob.status]?.label || selectedJob.status}
-                    {selectedJob.status === "completed" && mismatchCount > 0 && (
-                      <span className="ml-2 rounded-full bg-amber-100 px-2 py-0.5 font-medium text-amber-800">
-                        {mismatchCount} baris saldo tidak cocok
+                    {selectedJob.status === "completed" && aiRowCount > 0 && (
+                      <span
+                        className="ml-2 rounded-full bg-violet-100 px-2 py-0.5 font-medium text-violet-800"
+                        title="Halaman yang tidak lolos validasi parser dibaca ulang oleh AI"
+                      >
+                        {aiRowCount} baris dibaca AI
                       </span>
                     )}
                   </p>
                 </div>
-                {selectedJob.status === "completed" && results.length > 0 && (
-                  <Button size="sm" onClick={() => handleExport(selectedJob.id)}>
-                    <Download className="h-3.5 w-3.5 mr-2" />
-                    Export Excel
-                  </Button>
-                )}
+                <div className="flex items-center gap-2">
+                  {selectedJob.status === "completed" && mismatchCount > 0 && (
+                    <Button
+                      size="sm"
+                      variant={onlyMismatch ? "default" : "outline"}
+                      className={onlyMismatch ? "bg-amber-600 hover:bg-amber-700" : "border-amber-300 text-amber-800 hover:bg-amber-50"}
+                      onClick={() => setOnlyMismatch((v) => !v)}
+                      aria-pressed={onlyMismatch}
+                    >
+                      <AlertCircle className="h-3.5 w-3.5 mr-2" />
+                      {onlyMismatch ? "Tampilkan semua" : `Perlu dicek (${mismatchCount})`}
+                    </Button>
+                  )}
+                  {selectedJob.status === "completed" && results.length > 0 && (
+                    <Button size="sm" onClick={() => handleExport(selectedJob.id)}>
+                      <Download className="h-3.5 w-3.5 mr-2" />
+                      Export Excel
+                    </Button>
+                  )}
+                </div>
               </div>
 
               {/* Results table */}
@@ -511,7 +542,7 @@ export default function ScannerPage() {
                       </tr>
                     </thead>
                     <tbody>
-                      {results.map((row, i) => (
+                      {visibleRows.map(({ row, index: i }) => (
                         <tr
                           key={row.id}
                           className={`border-b border-border/40 hover:bg-muted/30 ${
@@ -525,6 +556,13 @@ export default function ScannerPage() {
                             {row.balance_ok === false && (
                               <span className="mt-0.5 inline-block rounded bg-amber-100 px-1.5 py-0.5 text-[11px] font-medium text-amber-800">
                                 Saldo tidak cocok, cek angka baris ini
+                              </span>
+                            )}
+                            {row.source && SOURCE_BADGE[row.source] && (
+                              <span
+                                className={`mt-0.5 ml-1 inline-block rounded px-1.5 py-0.5 text-[11px] font-medium ${SOURCE_BADGE[row.source].className}`}
+                              >
+                                {SOURCE_BADGE[row.source].label}
                               </span>
                             )}
                           </td>
