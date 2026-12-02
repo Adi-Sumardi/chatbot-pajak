@@ -23,6 +23,11 @@ class OCRResult(Base):
     saldo: Mapped[Decimal | None] = mapped_column(Numeric(18, 2), nullable=True)
     raw_text: Mapped[str | None] = mapped_column(Text, nullable=True)
     is_corrected: Mapped[bool] = mapped_column(Boolean, default=False)
+    # Where the row came from: parser | cloud_llm | local_llm | manual
+    source: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    # Running-balance check: True = saldo matches previous saldo + kredit − debit,
+    # False = mismatch (needs review), None = cannot be checked (no saldo / first row)
+    balance_ok: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     ocr_job = relationship("OCRJob", back_populates="results")

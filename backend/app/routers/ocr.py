@@ -1,6 +1,5 @@
 import uuid
 import logging
-from datetime import datetime
 from pathlib import Path
 
 import aiofiles
@@ -18,14 +17,19 @@ from app.models.document import Document
 from app.models.ocr_job import OCRJob
 from app.models.ocr_result import OCRResult
 from app.schemas.ocr import OCRJobResponse, OCRResultResponse, OCRResultUpdate
-from app.services.ocr_service import process_pdf, get_total_pages, export_to_excel, detect_bank_from_pdf
+from app.services.balance_check import check_running_balance
+from app.services.ocr_service import get_total_pages, export_to_excel, detect_bank_from_pdf
+from app.tasks.ocr_worker import notify_new_job
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
 router = APIRouter(prefix="/ocr", tags=["OCR Scanner"])
 
 
-@router.post("/scan", response_model=OCRJobResponse, status_code=status.HTTP_201_CREATED)
+ALLOWED_AI_MODELS = {"claude", "openai"}
+
+
+@router.post("/scan", response_model=OCRJobResponse, status_code=status.HTTP_202_ACCEPTED)
 async def scan_document(
     file: UploadFile = File(...),
     bank_name: str | None = Form(None),
@@ -34,11 +38,22 @@ async def scan_document(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """Upload a PDF bank statement and extract transactions via OCR."""
+    """Upload a PDF bank statement and queue it for extraction.
+
+    Returns immediately with a job in status "queued". The background worker
+    (app.tasks.ocr_worker) processes it; poll GET /ocr/jobs/{id} for progress.
+    """
     if file.content_type != "application/pdf":
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Hanya file PDF yang diperbolehkan.",
+        )
+    if ai_model not in ALLOWED_AI_MODELS:
+        ai_model = "claude"
+    if period_year is not None and not (2000 <= period_year <= 2100):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Tahun periode harus 4 digit, misalnya 2026.",
         )
 
     content = await file.read()
@@ -58,12 +73,26 @@ async def scan_document(
     async with aiofiles.open(file_path, "wb") as f:
         await f.write(content)
 
-    # Auto-detect bank if not provided
+    # Cheap checks up front so a broken PDF fails now, not minutes later in the queue
+    try:
+        total_pages = await _run_in_thread(get_total_pages, str(file_path))
+    except Exception:
+        file_path.unlink(missing_ok=True)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="File PDF tidak bisa dibuka. Pastikan file tidak rusak atau terkunci password.",
+        )
+    if total_pages == 0:
+        file_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="File PDF tidak memiliki halaman.")
+
     if not bank_name:
-        detected = await _run_in_thread(detect_bank_from_pdf, str(file_path))
+        try:
+            detected = await _run_in_thread(detect_bank_from_pdf, str(file_path))
+        except Exception:
+            detected = None
         bank_name = detected or "other"
 
-    # Save document record
     document = Document(
         user_id=current_user.id,
         file_name=file.filename or saved_name,
@@ -75,46 +104,20 @@ async def scan_document(
     db.add(document)
     await db.flush()
 
-    # Create OCR job
     ocr_job = OCRJob(
         user_id=current_user.id,
         document_id=document.id,
         bank_name=bank_name,
         period_year=period_year,
-        status="processing",
+        ai_model=ai_model,
+        status="queued",
+        total_pages=total_pages,
+        processed_pages=0,
     )
     db.add(ocr_job)
-    await db.flush()
-
-    # Process PDF (extract tables)
-    try:
-        total_pages = await _run_in_thread(get_total_pages, str(file_path))
-        ocr_job.total_pages = total_pages
-
-        rows = await process_pdf(str(file_path), bank_name, period_year, ai_model)
-
-        for row in rows:
-            result = OCRResult(
-                ocr_job_id=ocr_job.id,
-                row_number=row["row_number"],
-                tanggal=row.get("tanggal"),
-                keterangan=row.get("keterangan"),
-                debit=row.get("debit"),
-                kredit=row.get("kredit"),
-                saldo=row.get("saldo"),
-                raw_text=row.get("raw_text"),
-            )
-            db.add(result)
-
-        ocr_job.processed_pages = total_pages
-        ocr_job.status = "completed"
-        ocr_job.completed_at = datetime.utcnow()
-    except Exception as e:
-        logger.error(f"OCR processing failed: {e}", exc_info=True)
-        ocr_job.status = "failed"
-        ocr_job.error_message = "Gagal memproses file PDF. Pastikan file tidak corrupt."
-
-    await db.flush()
+    # Commit before waking the worker, otherwise it may look before the row is visible
+    await db.commit()
+    notify_new_job()
     return ocr_job
 
 
@@ -192,17 +195,24 @@ async def update_ocr_result(
     if not ocr_result:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Result not found")
 
-    if data.tanggal is not None:
-        ocr_result.tanggal = data.tanggal
-    if data.keterangan is not None:
-        ocr_result.keterangan = data.keterangan
-    if data.debit is not None:
-        ocr_result.debit = data.debit
-    if data.kredit is not None:
-        ocr_result.kredit = data.kredit
-    if data.saldo is not None:
-        ocr_result.saldo = data.saldo
+    # model_fields_set lets the client clear a field (e.g. a misread debit) by sending null
+    for field in data.model_fields_set:
+        setattr(ocr_result, field, getattr(data, field))
     ocr_result.is_corrected = True
+    ocr_result.source = "manual"
+    await db.flush()
+
+    # A corrected amount changes the expected saldo of every later row: recheck the job
+    rows = (
+        await db.execute(
+            select(OCRResult)
+            .where(OCRResult.ocr_job_id == ocr_result.ocr_job_id)
+            .order_by(OCRResult.row_number)
+        )
+    ).scalars().all()
+    for row, ok in zip(rows, check_running_balance(rows, settings.OCR_BALANCE_TOLERANCE)):
+        row.balance_ok = ok
+    await db.flush()
 
     return ocr_result
 

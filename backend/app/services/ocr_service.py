@@ -592,6 +592,7 @@ async def process_pdf(
     bank_name: str | None = None,
     year: int | None = None,
     ai_model: str = "claude",
+    on_progress=None,
 ) -> list[dict]:
     """Extract and parse bank statement from PDF.
 
@@ -599,7 +600,27 @@ async def process_pdf(
     1. LLM structuring (Claude Haiku primary, GPT-4.1-mini fallback)
        — handles any PDF format, corrects misaligned columns and wrong numbers
     2. Heuristic fallback (pdfplumber + regex) only if LLM fails or returns 0 rows
+
+    Every returned row carries "source": "cloud_llm" or "parser".
+    on_progress (async, pages_done:int) is forwarded to the LLM stage.
     """
+    rows = await _process_pdf(file_path, bank_name, year, ai_model, on_progress)
+    return rows
+
+
+def _tag(rows: list[dict], source: str) -> list[dict]:
+    for r in rows:
+        r["source"] = source
+    return rows
+
+
+async def _process_pdf(
+    file_path: str,
+    bank_name: str | None,
+    year: int | None,
+    ai_model: str,
+    on_progress,
+) -> list[dict]:
     from app.services.llm_ocr_service import (
         structure_with_llm,
         check_extraction_quality,
@@ -611,7 +632,7 @@ async def process_pdf(
     logger.warning(f"Starting LLM OCR: bank={bank_name}, model={ai_model}, file={file_path}")
     llm_results: list[dict] = []
     try:
-        llm_results = await structure_with_llm(file_path, bank_name, year, ai_model)
+        llm_results = await structure_with_llm(file_path, bank_name, year, ai_model, on_progress)
     except Exception as e:
         logger.warning(f"LLM OCR failed ({e}), falling back to heuristic...")
 
@@ -619,7 +640,7 @@ async def process_pdf(
     llm_ok = total_rows >= QUALITY_MIN_ROWS and fill_rate >= QUALITY_FILL_RATE
     if llm_ok:
         logger.warning(f"LLM OCR success: {total_rows} rows, fill_rate={fill_rate:.0%}")
-        return llm_results
+        return _tag(llm_results, "cloud_llm")
 
     logger.warning(
         f"LLM OCR quality low (rows={total_rows}, fill_rate={fill_rate:.0%}), "
@@ -641,14 +662,14 @@ async def process_pdf(
     logger.warning(f"Heuristic extraction: {heur_total} rows, fill_rate={heur_fill_rate:.0%}")
 
     if not llm_results:
-        return heuristic_results
+        return _tag(heuristic_results, "parser")
     if not heuristic_results:
-        return llm_results
+        return _tag(llm_results, "cloud_llm")
 
     # Both non-empty and neither passed the quality bar outright — pick whichever is better.
     if heur_fill_rate > fill_rate or (heur_fill_rate == fill_rate and heur_total > total_rows):
-        return heuristic_results
-    return llm_results
+        return _tag(heuristic_results, "parser")
+    return _tag(llm_results, "cloud_llm")
 
 
 def get_total_pages(file_path: str) -> int:

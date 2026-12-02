@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import {
   ScanLine,
   Upload,
@@ -46,7 +46,12 @@ interface OCRResult {
   kredit: number | string | null;
   saldo: number | string | null;
   is_corrected: boolean;
+  source: string | null;
+  balance_ok: boolean | null;
 }
+
+const POLL_INTERVAL_MS = 2000;
+const isActive = (status: string) => status === "queued" || status === "processing";
 
 const BANK_LABELS: Record<string, string> = {
   bca: "BCA",
@@ -64,7 +69,7 @@ const BANK_LABELS: Record<string, string> = {
 
 const STATUS_CONFIG: Record<string, { icon: typeof CheckCircle2; color: string; label: string }> = {
   completed: { icon: CheckCircle2, color: "text-green-600", label: "Selesai" },
-  processing: { icon: Loader2, color: "text-blue-600", label: "Memproses..." },
+  processing: { icon: Loader2, color: "text-blue-600", label: "Memproses" },
   queued: { icon: Clock, color: "text-yellow-600", label: "Antrian" },
   failed: { icon: AlertCircle, color: "text-red-600", label: "Gagal" },
 };
@@ -82,18 +87,54 @@ export default function ScannerPage() {
   const [deleteTarget, setDeleteTarget] = useState<OCRJob | null>(null);
   const [scanError, setScanError] = useState<string | null>(null);
 
+  // Id of the job whose results the right panel should show. Responses for any
+  // other job (user clicked away while loading) are ignored.
+  const selectedIdRef = useRef<string | null>(null);
+  const selectedStatusRef = useRef<string | null>(null);
+
+  const loadResults = useCallback(async (jobId: string) => {
+    setLoadingResults(true);
+    try {
+      const res = await api.get(`/ocr/jobs/${jobId}/results`);
+      if (selectedIdRef.current === jobId) setResults(res.data);
+    } catch (err) {
+      console.error("Failed to fetch results:", err);
+      if (selectedIdRef.current === jobId) setResults([]);
+    } finally {
+      if (selectedIdRef.current === jobId) setLoadingResults(false);
+    }
+  }, []);
+
   const fetchJobs = useCallback(async () => {
     try {
-      const res = await api.get("/ocr/jobs");
+      const res = await api.get<OCRJob[]>("/ocr/jobs");
       setJobs(res.data);
+      // Keep the open job in sync; load its rows the moment it finishes
+      const selId = selectedIdRef.current;
+      if (selId) {
+        const fresh = res.data.find((j) => j.id === selId) ?? null;
+        const wasActive = selectedStatusRef.current !== null && isActive(selectedStatusRef.current);
+        selectedStatusRef.current = fresh?.status ?? null;
+        if (!fresh) selectedIdRef.current = null;
+        setSelectedJob(fresh);
+        if (fresh && wasActive && fresh.status === "completed") loadResults(fresh.id);
+      }
     } catch (err) {
       console.error("Failed to fetch jobs:", err);
     }
-  }, []);
+  }, [loadResults]);
 
   useEffect(() => {
     fetchJobs();
   }, [fetchJobs]);
+
+  // Poll while any job is queued/processing; stop as soon as all are settled
+  const hasActiveJobs = jobs.some((j) => isActive(j.status));
+  useEffect(() => {
+    if (!hasActiveJobs) return;
+    const id = setInterval(fetchJobs, POLL_INTERVAL_MS);
+    return () => clearInterval(id);
+  }, [hasActiveJobs, fetchJobs]);
 
   const handleDrag = (e: React.DragEvent) => {
     e.preventDefault();
@@ -123,12 +164,12 @@ export default function ScannerPage() {
       }
       const res = await api.post("/ocr/scan", formData, {
         headers: { "Content-Type": "multipart/form-data" },
-        timeout: 290000, // just under nginx's 300s proxy_read_timeout for large multi-page statements
+        timeout: 120000, // upload only — extraction now runs in the background
       });
       setFile(null);
       setPeriodYear("");
-      await fetchJobs();
-      // Auto-select the new job
+      // The job is queued and processed in the background; select it and let polling track it
+      setJobs((prev) => [res.data, ...prev.filter((j) => j.id !== res.data.id)]);
       handleSelectJob(res.data);
     } catch (err: unknown) {
       console.error("Scan failed:", err);
@@ -139,21 +180,15 @@ export default function ScannerPage() {
     }
   };
 
-  const handleSelectJob = async (job: OCRJob) => {
+  const handleSelectJob = (job: OCRJob) => {
+    selectedIdRef.current = job.id;
+    selectedStatusRef.current = job.status;
     setSelectedJob(job);
+    setResults([]);
     if (job.status === "completed") {
-      setLoadingResults(true);
-      try {
-        const res = await api.get(`/ocr/jobs/${job.id}/results`);
-        setResults(res.data);
-      } catch (err) {
-        console.error("Failed to fetch results:", err);
-        setResults([]);
-      } finally {
-        setLoadingResults(false);
-      }
+      loadResults(job.id);
     } else {
-      setResults([]);
+      setLoadingResults(false);
     }
   };
 
@@ -167,6 +202,8 @@ export default function ScannerPage() {
     try {
       await api.delete(`/ocr/jobs/${deleteTarget.id}`);
       if (selectedJob?.id === deleteTarget.id) {
+        selectedIdRef.current = null;
+        selectedStatusRef.current = null;
         setSelectedJob(null);
         setResults([]);
       }
@@ -207,6 +244,10 @@ export default function ScannerPage() {
 
   const totalDebit = results.reduce((sum, r) => sum + (toNum(r.debit) || 0), 0);
   const totalKredit = results.reduce((sum, r) => sum + (toNum(r.kredit) || 0), 0);
+  const mismatchCount = results.filter((r) => r.balance_ok === false).length;
+
+  const progressPct = (job: OCRJob) =>
+    job.total_pages ? Math.min(100, Math.round((job.processed_pages / job.total_pages) * 100)) : 0;
 
   return (
     <div className="flex h-full flex-col overflow-hidden">
@@ -297,7 +338,7 @@ export default function ScannerPage() {
               {scanning ? (
                 <>
                   <Loader2 className="h-3.5 w-3.5 mr-2 animate-spin" />
-                  Memproses...
+                  Mengunggah...
                 </>
               ) : (
                 <>
@@ -339,7 +380,7 @@ export default function ScannerPage() {
                         isSelected ? "bg-primary/10" : "hover:bg-muted"
                       }`}
                     >
-                      <StatusIcon className={`h-4 w-4 shrink-0 ${statusColor} ${job.status === "processing" ? "animate-spin" : ""}`} />
+                      <StatusIcon className={`h-4 w-4 shrink-0 ${statusColor} ${job.status === "processing" ? "animate-spin" : ""}`} aria-label={STATUS_CONFIG[job.status]?.label || job.status} />
                       <div className="flex-1 min-w-0">
                         <p className="text-xs font-medium truncate">
                           {BANK_LABELS[job.bank_name || "other"]}
@@ -353,6 +394,19 @@ export default function ScannerPage() {
                             minute: "2-digit",
                           })}
                         </p>
+                        {isActive(job.status) && (
+                          <div className="mt-1.5 flex items-center gap-2">
+                            <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-blue-100">
+                              <div
+                                className="h-full rounded-full bg-blue-600 transition-[width] duration-500"
+                                style={{ width: `${progressPct(job)}%` }}
+                              />
+                            </div>
+                            <span className="text-[11px] font-medium text-blue-700 tabular-nums">
+                              {job.status === "queued" ? "Antrean" : `${job.processed_pages}/${job.total_pages ?? "?"}`}
+                            </span>
+                          </div>
+                        )}
                       </div>
                       <div className="hidden group-hover:flex items-center gap-0.5">
                         <button
@@ -384,7 +438,14 @@ export default function ScannerPage() {
                   <p className="text-xs text-muted-foreground">
                     {selectedJob.status === "completed"
                       ? `${results.length} transaksi ditemukan`
-                      : STATUS_CONFIG[selectedJob.status]?.label || selectedJob.status}
+                      : selectedJob.status === "processing"
+                        ? `Memproses halaman ${selectedJob.processed_pages} dari ${selectedJob.total_pages ?? "?"}`
+                        : STATUS_CONFIG[selectedJob.status]?.label || selectedJob.status}
+                    {selectedJob.status === "completed" && mismatchCount > 0 && (
+                      <span className="ml-2 rounded-full bg-amber-100 px-2 py-0.5 font-medium text-amber-800">
+                        {mismatchCount} baris saldo tidak cocok
+                      </span>
+                    )}
                   </p>
                 </div>
                 {selectedJob.status === "completed" && results.length > 0 && (
@@ -406,6 +467,25 @@ export default function ScannerPage() {
                   <h3 className="text-sm font-semibold text-red-600">Scan Gagal</h3>
                   <p className="text-xs text-muted-foreground mt-1 max-w-md">
                     {selectedJob.error_message || "Terjadi kesalahan saat memproses PDF."}
+                  </p>
+                </div>
+              ) : isActive(selectedJob.status) ? (
+                <div className="flex-1 flex flex-col items-center justify-center text-center p-8">
+                  <Loader2 className="h-10 w-10 animate-spin text-primary mb-4" />
+                  <h3 className="text-sm font-semibold">
+                    {selectedJob.status === "queued" ? "Menunggu antrean..." : "Sedang mengekstrak transaksi..."}
+                  </h3>
+                  <div className="mt-4 h-2 w-64 max-w-full overflow-hidden rounded-full bg-blue-100">
+                    <div
+                      className="h-full rounded-full bg-blue-600 transition-[width] duration-500"
+                      style={{ width: `${progressPct(selectedJob)}%` }}
+                    />
+                  </div>
+                  <p className="mt-2 text-xs text-muted-foreground tabular-nums">
+                    Halaman {selectedJob.processed_pages} / {selectedJob.total_pages ?? "?"}
+                  </p>
+                  <p className="mt-4 max-w-sm text-xs text-muted-foreground">
+                    Proses berjalan di server. Anda boleh pindah halaman atau menutup tab, hasilnya tetap tersimpan.
                   </p>
                 </div>
               ) : results.length === 0 ? (
@@ -435,13 +515,18 @@ export default function ScannerPage() {
                         <tr
                           key={row.id}
                           className={`border-b border-border/40 hover:bg-muted/30 ${
-                            row.is_corrected ? "bg-yellow-50/50" : ""
+                            row.balance_ok === false ? "bg-amber-50" : row.is_corrected ? "bg-blue-50/40" : ""
                           }`}
                         >
                           <td className="px-4 py-2 text-muted-foreground">{i + 1}</td>
                           <td className="px-4 py-2">{formatDate(row.tanggal)}</td>
-                          <td className="px-4 py-2 max-w-xs truncate" title={row.keterangan || ""}>
-                            {row.keterangan || "-"}
+                          <td className="px-4 py-2 max-w-xs" title={row.keterangan || ""}>
+                            <div className="truncate">{row.keterangan || "-"}</div>
+                            {row.balance_ok === false && (
+                              <span className="mt-0.5 inline-block rounded bg-amber-100 px-1.5 py-0.5 text-[11px] font-medium text-amber-800">
+                                Saldo tidak cocok, cek angka baris ini
+                              </span>
+                            )}
                           </td>
                           <td className="px-4 py-2 text-right font-mono text-red-600">
                             {row.debit ? formatMoney(row.debit) : "-"}

@@ -1,3 +1,4 @@
+import asyncio
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
@@ -23,9 +24,21 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Startup
+    worker_task = None
+    stop = asyncio.Event()
+    if settings.OCR_WORKER_ENABLED:
+        from app.database import async_session
+        from app.tasks.ocr_worker import run_worker
+
+        worker_task = asyncio.create_task(run_worker(async_session, stop))
     yield
-    # Shutdown
+    if worker_task is not None:
+        stop.set()
+        worker_task.cancel()  # an in-flight job is requeued by another worker via its stale heartbeat
+        try:
+            await worker_task
+        except (asyncio.CancelledError, Exception):
+            pass
 
 
 app = FastAPI(

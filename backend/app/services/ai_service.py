@@ -35,7 +35,7 @@ def build_messages(
 async def stream_openai(
     messages: list[dict],
     system_prompt: str,
-    model: str = "gpt-4.1",
+    model: str | None = None,
 ) -> AsyncGenerator[str, None]:
     """Stream response from OpenAI."""
     client = _get_openai_client()
@@ -43,7 +43,7 @@ async def stream_openai(
     all_messages = [{"role": "system", "content": system_prompt}] + messages
 
     stream = await client.chat.completions.create(
-        model=model,
+        model=model or settings.CHAT_MODEL_OPENAI,
         messages=all_messages,
         stream=True,
         temperature=0.7,
@@ -58,13 +58,13 @@ async def stream_openai(
 async def stream_claude(
     messages: list[dict],
     system_prompt: str,
-    model: str = "claude-sonnet-4-6",
+    model: str | None = None,
 ) -> AsyncGenerator[str, None]:
     """Stream response from Claude."""
     client = _get_anthropic_client()
 
     async with client.messages.stream(
-        model=model,
+        model=model or settings.CHAT_MODEL_CLAUDE,
         system=system_prompt,
         messages=messages,
         max_tokens=4096,
@@ -96,7 +96,7 @@ async def generate_title(message: str, ai_model: str = "openai") -> str:
         if ai_model == "claude":
             client = _get_anthropic_client()
             response = await client.messages.create(
-                model="claude-haiku-4-5-20251001",
+                model=settings.FAST_MODEL_CLAUDE,
                 system="Kamu adalah asisten yang membuat judul singkat.",
                 messages=[{"role": "user", "content": prompt}],
                 max_tokens=50,
@@ -105,7 +105,7 @@ async def generate_title(message: str, ai_model: str = "openai") -> str:
         else:
             client = _get_openai_client()
             response = await client.chat.completions.create(
-                model="gpt-4.1-mini",
+                model=settings.FAST_MODEL_OPENAI,
                 messages=[
                     {"role": "system", "content": "Kamu adalah asisten yang membuat judul singkat."},
                     {"role": "user", "content": prompt},

@@ -20,7 +20,9 @@ class OCRJobResponse(BaseModel):
     error_message: str | None
     total_pages: int | None
     processed_pages: int
+    ai_model: str
     created_at: datetime
+    started_at: datetime | None
     completed_at: datetime | None
 
     model_config = {"from_attributes": True}
@@ -36,6 +38,8 @@ class OCRResultResponse(BaseModel):
     kredit: Decimal | None
     saldo: Decimal | None
     is_corrected: bool
+    source: str | None
+    balance_ok: bool | None
 
     model_config = {"from_attributes": True}
 

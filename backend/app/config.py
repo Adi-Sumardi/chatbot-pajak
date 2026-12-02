@@ -21,6 +21,20 @@ class Settings(BaseSettings):
     OPENAI_API_KEY: str = ""
     ANTHROPIC_API_KEY: str = ""
 
+    # AI model names — override in .env to upgrade models without code changes
+    CHAT_MODEL_CLAUDE: str = "claude-sonnet-4-6"
+    CHAT_MODEL_OPENAI: str = "gpt-4.1"
+    FAST_MODEL_CLAUDE: str = "claude-haiku-4-5-20251001"  # titles + OCR structuring
+    FAST_MODEL_OPENAI: str = "gpt-4.1-mini"
+
+    # OCR background worker
+    OCR_WORKER_ENABLED: bool = True
+    OCR_WORKER_POLL_SECONDS: float = 5.0      # idle poll interval for new queued jobs
+    OCR_JOB_HEARTBEAT_SECONDS: float = 20.0   # how often a running job proves it is alive
+    OCR_JOB_STALE_SECONDS: float = 180.0      # no heartbeat this long → job is requeued
+    OCR_JOB_MAX_ATTEMPTS: int = 2             # a job that crashes the worker this often is failed
+    OCR_BALANCE_TOLERANCE: float = 1.0        # rupiah; running-balance check tolerance
+
     # File Storage
     UPLOAD_DIR: str = "storage/uploads"
     EXPORT_DIR: str = "storage/exports"

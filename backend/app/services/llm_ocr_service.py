@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import re
+from collections.abc import Awaitable, Callable
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 
@@ -185,7 +186,7 @@ def _build_prompt(text: str, bank_name: str | None, chunk_info: str, year: int |
 async def _call_claude(prompt: str) -> str:
     client = anthropic.AsyncAnthropic(api_key=settings.ANTHROPIC_API_KEY)
     msg = await client.messages.create(
-        model="claude-haiku-4-5-20251001",
+        model=settings.FAST_MODEL_CLAUDE,
         max_tokens=MAX_OUTPUT_TOKENS,
         messages=[{"role": "user", "content": prompt}],
     )
@@ -195,7 +196,7 @@ async def _call_claude(prompt: str) -> str:
 async def _call_openai(prompt: str) -> str:
     client = openai.AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
     resp = await client.chat.completions.create(
-        model="gpt-4.1-mini",
+        model=settings.FAST_MODEL_OPENAI,
         max_tokens=MAX_OUTPUT_TOKENS,
         messages=[{"role": "user", "content": prompt}],
     )
@@ -241,9 +242,13 @@ async def structure_with_llm(
     bank_name: str | None = None,
     year: int | None = None,
     ai_model: str = "claude",
+    on_progress: Callable[[int], Awaitable[None]] | None = None,
 ) -> list[dict]:
     """
     Extract and structure a bank statement PDF using LLM.
+
+    on_progress, if given, is awaited with the number of pages finished so far
+    each time a chunk completes (chunks finish out of order; the count only grows).
 
     Strategy for large documents (50+ pages):
     - Extracts raw text per page
@@ -256,7 +261,8 @@ async def structure_with_llm(
     logger.info(f"LLM OCR: processing {total_pages} pages, bank={bank_name}, model={ai_model}")
 
     # Build chunks — skip blank pages, truncate oversized text
-    chunks: list[tuple[str, str]] = []
+    chunks: list[tuple[str, str, int]] = []  # (text, label, pages covered)
+    blank_pages = 0
     for i in range(0, total_pages, CHUNK_SIZE_PAGES):
         page_slice = pages_text[i:i + CHUNK_SIZE_PAGES]
         parts = [
@@ -265,6 +271,7 @@ async def structure_with_llm(
             if text.strip()
         ]
         if not parts:
+            blank_pages += len(page_slice)
             continue
         combined = "\n\n--- Halaman Baru ---\n\n".join(parts)
         if len(combined) > MAX_CHARS_PER_CHUNK:
@@ -273,7 +280,7 @@ async def structure_with_llm(
             cutoff = combined.rfind("\n", 0, MAX_CHARS_PER_CHUNK)
             combined = combined[:cutoff] if cutoff > 0 else combined[:MAX_CHARS_PER_CHUNK]
         end_page = min(i + CHUNK_SIZE_PAGES, total_pages)
-        chunks.append((combined, f"halaman {i + 1}–{end_page}"))
+        chunks.append((combined, f"halaman {i + 1}–{end_page}", len(page_slice)))
 
     if not chunks:
         logger.warning("LLM OCR: no text found in PDF pages")
@@ -282,10 +289,21 @@ async def structure_with_llm(
     logger.info(f"LLM OCR: {len(chunks)} chunk(s) → {MAX_PARALLEL_CALLS} parallel max")
 
     semaphore = asyncio.Semaphore(MAX_PARALLEL_CALLS)
-    tasks = [
-        _process_one_chunk(text, bank_name, info, ai_model, semaphore, year)
-        for text, info in chunks
-    ]
+    pages_done = blank_pages
+
+    async def _run(text: str, info: str, n_pages: int) -> list[dict]:
+        nonlocal pages_done
+        try:
+            return await _process_one_chunk(text, bank_name, info, ai_model, semaphore, year)
+        finally:
+            pages_done += n_pages
+            if on_progress is not None:
+                try:
+                    await on_progress(pages_done)
+                except Exception as e:  # progress reporting must never break extraction
+                    logger.warning(f"OCR progress callback failed: {e}")
+
+    tasks = [_run(text, info, n) for text, info, n in chunks]
     chunk_results = await asyncio.gather(*tasks, return_exceptions=True)
 
     # Merge all rows
