@@ -53,7 +53,7 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="id" suppressHydrationWarning>
+    <html lang="id" suppressHydrationWarning className={`${jakarta.variable} ${jetbrains.variable}`}>
       <head>
         <script dangerouslySetInnerHTML={{ __html: THEME_SCRIPT }} />
         <meta name="mobile-web-app-capable" content="yes" />
@@ -62,7 +62,7 @@ export default function RootLayout({
         <meta name="apple-mobile-web-app-title" content="Docscan AI Pajak" />
         <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
       </head>
-      <body className={`${jakarta.variable} ${jetbrains.variable} antialiased`}>
+      <body className="font-sans antialiased">
         <AuthProvider>
           <ToastProvider>{children}</ToastProvider>
         </AuthProvider>
