@@ -205,7 +205,7 @@ REDIS_URL=redis://127.0.0.1:6379/0
 |---|---|---|
 | **1. Fondasi** ✅ 2026-12-01 | Job antrean + polling, validasi saldo berjalan, kolom `source`/`balance_ok`, model di `.env` | Scan tidak lagi memblokir request; kualitas terukur per baris |
 | **2. Balik urutan** ✅ 2026-12-02 | Parser deterministik dulu, eskalasi cloud hanya untuk halaman gagal (`local_first` tanpa tier lokal dulu) | Biaya & data ke cloud turun drastis tanpa butuh GPU |
-| **3. Server lokal + LLM lokal** | Deploy ke PC, Ollama + Qwen, tier T1 TSV, judul chat lokal | Mayoritas eskalasi selesai tanpa cloud |
+| **3. Server lokal + LLM lokal** ✅ 2026-12-02 | Deploy ke PC, Ollama + Qwen, tier T1 TSV, judul chat lokal | Mayoritas eskalasi selesai tanpa cloud |
 | **4. OCR scan** | PaddleOCR GPU + Tesseract cadangan, deteksi per halaman | PDF hasil scan/foto didukung |
 | **5. Koreksi manual & RAG** | Edit inline di UI, embedding bge-m3 untuk lampiran chat | Lingkaran koreksi tertutup; chat lebih hemat token |
 
@@ -235,3 +235,13 @@ Ambang `QUALITY_FILL_RATE`, toleransi saldo, `LOCAL_LLM_TIMEOUT_S`, dan ukuran c
 | Qwen 7B "memperbaiki" angka secara mengarang | Hasil T1 **wajib** lolos validasi saldo; kalau gagal tidak disimpan sebagai benar |
 | Internet putus | OCR & parser tetap jalan; chat otomatis menawarkan mode lokal |
 | Server rusak / SSD gagal | Backup harian ke luar mesin + UPS |
+
+---
+
+## Catatan hasil fase 2–3 (2026-12-02, server kkpanwar)
+
+- Qwen2.5 7B Q4 di RTX 3050: **context 6144 → 100% GPU, ~34 token/detik**. Context 8192 meluber ke CPU (<1 token/detik), jadi `LOCAL_LLM_NUM_CTX=6144`.
+- Output TSV diganti format `|` + satu contoh: Qwen 7B menulis `<TAB>` secara harfiah. Satu halaman ~7–20 detik.
+- 5 rekening koran asli (4 BCA 2–39 halaman, 1 BRI): setelah perbaikan parser layout, **semua halaman BCA lolos tanpa LLM** dan jumlah serta total baris sama persis dengan ringkasan MUTASI CR/DB dari BCA. Halaman BRI yang gagal saldo diperbaiki Qwen dalam 7 detik.
+- Deploy: systemd (bukan Docker) mengikuti `deploy.sh`, Cloudflare Tunnel `docscan-kkpanwar` → nginx 127.0.0.1:80 → docscan.msarconsulting.com.
+
